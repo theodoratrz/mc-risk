@@ -1,0 +1,15 @@
+-----------------------------------------------------------------------------------------
+Benchmark                               Time             CPU   Iterations UserCounters...
+-----------------------------------------------------------------------------------------
+BM_PhiloxBlock_mean                  7.41 ns         7.37 ns            5 bytes_per_second=2.02307Gi/s items_per_second=135.766M/s
+BM_PhiloxBlock_median                7.42 ns         7.39 ns            5 bytes_per_second=2.01709Gi/s items_per_second=135.364M/s
+BM_PhiloxBlock_stddev               0.139 ns        0.132 ns            5 bytes_per_second=37.3743Mi/s items_per_second=2.44936M/s
+BM_PhiloxBlock_cv                    1.87 %          1.79 %             5 bytes_per_second=1.80% items_per_second=1.80%
+BM_Normal_mean                       15.2 ns         15.2 ns            5 items_per_second=65.7828M/s
+BM_Normal_median                     15.3 ns         15.2 ns            5 items_per_second=65.6621M/s
+BM_Normal_stddev                    0.096 ns        0.104 ns            5 items_per_second=452.212k/s
+BM_Normal_cv                         0.63 %          0.69 %             5 items_per_second=0.69%
+BM_GbmCallPaths/1000000_mean     36763474 ns     36682568 ns            5 items_per_second=27.2614M/s
+BM_GbmCallPaths/1000000_median   36731445 ns     36673263 ns            5 items_per_second=27.2678M/s
+BM_GbmCallPaths/1000000_stddev     210130 ns       172261 ns            5 items_per_second=128.107k/s
+BM_GbmCallPaths/1000000_cv           0.57 %          0.47 %             5 items_per_second=0.47%
