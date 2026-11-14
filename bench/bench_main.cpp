@@ -1,9 +1,14 @@
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #include "mcr/gbm.hpp"
+#include "mcr/linalg.hpp"
+#include "mcr/multi_gbm.hpp"
 #include "mcr/philox.hpp"
+#include "mcr/risk.hpp"
 
 static void BM_PhiloxBlock(benchmark::State& st) {
   mcr::Philox4x32::Counter c{0, 0, 0, 0};
@@ -38,3 +43,56 @@ static void BM_GbmCallPaths(benchmark::State& st) {
   st.SetItemsProcessed(st.iterations() * st.range(0));  // paths/sec
 }
 BENCHMARK(BM_GbmCallPaths)->Arg(1'000'000);
+
+// ---- multi-asset risk ----
+
+namespace {
+
+// n assets, equicorrelation 0.3 (positive definite for any n), ten-day horizon.
+mcr::CorrelatedGbm equicorrelated_model(std::size_t n) {
+  std::vector<mcr::Asset> assets;
+  mcr::Matrix rho(n, n);
+  for (std::size_t i = 0; i < n; ++i) {
+    assets.push_back({100.0 + static_cast<double>(i), 0.05, 0.2 + 0.01 * static_cast<double>(i % 10)});
+    for (std::size_t j = 0; j < n; ++j) rho(i, j) = i == j ? 1.0 : 0.3;
+  }
+  return mcr::CorrelatedGbm(std::move(assets), rho, 10.0 / 252.0);
+}
+
+}  // namespace
+
+// Paths per second of simulate_pnl for N assets: N normals, an O(N^2) triangular
+// product and N exps per path.
+static void BM_SimulatePnl(benchmark::State& st) {
+  const auto n_assets = static_cast<std::size_t>(st.range(0));
+  constexpr std::uint64_t kPaths = 100'000;
+  const auto model = equicorrelated_model(n_assets);
+  const mcr::Portfolio pf{std::vector<double>(n_assets, 1.0)};
+  std::vector<double> pnl(kPaths);
+  for (auto _ : st) {
+    mcr::simulate_pnl(model, pf, 42, 0, kPaths, pnl);
+    benchmark::DoNotOptimize(pnl.data());
+    benchmark::ClobberMemory();
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // paths/sec
+}
+BENCHMARK(BM_SimulatePnl)->Arg(1)->Arg(10)->Arg(50)->Unit(benchmark::kMillisecond);
+
+// VaR + CVaR at 99% over 10M P&L samples (nth_element + sorting the 100k tail).
+// The buffer is restored to path order before every iteration, outside the timer.
+static void BM_TailRisk(benchmark::State& st) {
+  const auto n = static_cast<std::uint64_t>(st.range(0));
+  const auto model = equicorrelated_model(1);
+  std::vector<double> source(n);
+  mcr::simulate_pnl(model, mcr::Portfolio{{1.0}}, 42, 0, n, source);
+  std::vector<double> pnl(n);
+  for (auto _ : st) {
+    st.PauseTiming();
+    std::copy(source.begin(), source.end(), pnl.begin());
+    st.ResumeTiming();
+    auto r = mcr::tail_risk(pnl, 0.99);
+    benchmark::DoNotOptimize(r);
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(n));  // samples/sec
+}
+BENCHMARK(BM_TailRisk)->Arg(10'000'000)->Unit(benchmark::kMillisecond);

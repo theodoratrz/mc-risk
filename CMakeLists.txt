@@ -53,7 +53,8 @@ if(MCR_BUILD_TESTS)
     tests/test_black_scholes.cpp
     tests/test_moments.cpp
     tests/test_linalg.cpp
-    tests/test_multi_gbm.cpp)
+    tests/test_multi_gbm.cpp
+    tests/test_risk.cpp)
   target_link_libraries(mcr_tests PRIVATE mcr mcr_options GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(mcr_tests)
