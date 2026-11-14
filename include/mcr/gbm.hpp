@@ -36,16 +36,31 @@ struct McResult {
   std::uint64_t paths;
 };
 
+// Exact GBM step S(t) = S(0) exp((mu - sigma^2/2) t + sigma sqrt(t) z), split into
+// three helpers. Every engine goes through these, so the same inputs give the
+// same floating-point expressions (including any FMA contraction the compiler
+// applies) and a one-asset path is bit-identical across engines.
+[[nodiscard]] inline double gbm_drift_term(double mu, double vol, double t) noexcept {
+  return (mu - 0.5 * vol * vol) * t;
+}
+[[nodiscard]] inline double gbm_vol_term(double vol, double t) noexcept {
+  return vol * std::sqrt(t);
+}
+[[nodiscard]] inline double gbm_step(double spot, double drift_term, double vol_term,
+                                     double z) noexcept {
+  return spot * std::exp(drift_term + vol_term * z);
+}
+
 // Accumulate discounted payoffs for paths [first, last) into `acc`.
 template <Payoff P>
 void accumulate_gbm(const bs::Params& m, const P& payoff, std::uint64_t seed,
                     std::uint64_t first, std::uint64_t last, Moments& acc) {
-  const double drift = (m.rate - 0.5 * m.vol * m.vol) * m.expiry;
-  const double diffusion = m.vol * std::sqrt(m.expiry);
+  const double drift = gbm_drift_term(m.rate, m.vol, m.expiry);
+  const double diffusion = gbm_vol_term(m.vol, m.expiry);
   const double disc = std::exp(-m.rate * m.expiry);
   for (std::uint64_t i = first; i < last; ++i) {
     PhiloxRng rng(seed, i);
-    const double st = m.spot * std::exp(drift + diffusion * rng.normal());
+    const double st = gbm_step(m.spot, drift, diffusion, rng.normal());
     acc.add(disc * payoff(st));
   }
 }

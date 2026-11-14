@@ -1,0 +1,128 @@
+#pragma once
+// Correlated multi-asset GBM over a single horizon, and linear-portfolio P&L.
+//
+// Each asset follows dS_k = mu_k S_k dt + sigma_k S_k dW_k with corr(dW_i, dW_j) =
+// rho_ij. Terminal prices are sampled exactly in one step:
+//   S_k(h) = S_k(0) exp((mu_k - sigma_k^2/2) h + sigma_k sqrt(h) (L z)_k),
+// with L the Cholesky factor of rho and z ~ N(0, I) drawn from PhiloxRng(seed, path).
+// The output for a path is a pure function of (seed, path), as everywhere else.
+//
+// mu is the real-world drift: risk is measured under the physical measure, not the
+// pricing measure.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "mcr/gbm.hpp"
+#include "mcr/linalg.hpp"
+#include "mcr/philox.hpp"
+
+namespace mcr {
+
+struct Asset {
+  double spot;
+  double drift;  // real-world mu, annualised
+  double vol;    // annualised sigma
+};
+
+class CorrelatedGbm {
+ public:
+  // Throws std::invalid_argument on: no assets, correlation size mismatch,
+  // non-unit diagonal, |rho_ij| > 1, rho not symmetric or not positive definite,
+  // spot <= 0, vol < 0, horizon <= 0, or non-finite inputs.
+  CorrelatedGbm(std::vector<Asset> assets, const Matrix& correlation, double horizon)
+      : assets_(std::move(assets)), chol_(validated_cholesky(assets_, correlation)),
+        horizon_(horizon) {
+    if (!(horizon > 0.0) || !std::isfinite(horizon))
+      throw std::invalid_argument("CorrelatedGbm: horizon must be positive and finite");
+    drift_term_.reserve(assets_.size());
+    vol_term_.reserve(assets_.size());
+    for (const Asset& a : assets_) {
+      drift_term_.push_back(gbm_drift_term(a.drift, a.vol, horizon_));
+      vol_term_.push_back(gbm_vol_term(a.vol, horizon_));
+    }
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return assets_.size(); }
+  [[nodiscard]] const std::vector<Asset>& assets() const noexcept { return assets_; }
+  [[nodiscard]] const Matrix& cholesky_factor() const noexcept { return chol_; }
+  [[nodiscard]] double horizon() const noexcept { return horizon_; }
+
+  // Terminal prices of path `path`. `out` must have size() elements.
+  void terminal_prices(std::uint64_t seed, std::uint64_t path,
+                       std::span<double> out) const noexcept {
+    const std::size_t n = assets_.size();
+    PhiloxRng rng(seed, path);
+    for (std::size_t k = 0; k < n; ++k) out[k] = rng.normal();
+    // out <- L z in place. Row k reads only z_0..z_k, so going from the last row
+    // up, every entry it reads is still an untouched z.
+    for (std::size_t k = n; k-- > 0;) {
+      double x = 0.0;
+      for (std::size_t j = 0; j <= k; ++j) x += chol_(k, j) * out[j];
+      out[k] = x;
+    }
+    for (std::size_t k = 0; k < n; ++k)
+      out[k] = gbm_step(assets_[k].spot, drift_term_[k], vol_term_[k], out[k]);
+  }
+
+ private:
+  static Matrix validated_cholesky(const std::vector<Asset>& assets, const Matrix& rho) {
+    const std::size_t n = assets.size();
+    if (n == 0) throw std::invalid_argument("CorrelatedGbm: no assets");
+    if (rho.rows() != n || rho.cols() != n)
+      throw std::invalid_argument("CorrelatedGbm: correlation size does not match assets");
+    for (const Asset& a : assets) {
+      if (!(a.spot > 0.0) || !std::isfinite(a.spot))
+        throw std::invalid_argument("CorrelatedGbm: spot must be positive and finite");
+      if (!(a.vol >= 0.0) || !std::isfinite(a.vol))
+        throw std::invalid_argument("CorrelatedGbm: vol must be non-negative and finite");
+      if (!std::isfinite(a.drift))
+        throw std::invalid_argument("CorrelatedGbm: drift must be finite");
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      if (rho(i, i) != 1.0)
+        throw std::invalid_argument("CorrelatedGbm: correlation diagonal must be 1");
+      for (std::size_t j = 0; j < n; ++j)
+        if (!(std::abs(rho(i, j)) <= 1.0))
+          throw std::invalid_argument("CorrelatedGbm: correlation entries must be in [-1, 1]");
+    }
+    return cholesky(rho);  // checks symmetry and positive definiteness
+  }
+
+  std::vector<Asset> assets_;
+  Matrix chol_;
+  double horizon_;
+  std::vector<double> drift_term_;
+  std::vector<double> vol_term_;
+};
+
+struct Portfolio {
+  std::vector<double> quantity;  // units held per asset; negative = short
+};
+
+// out[i - first] = P&L of path i = sum_k q_k (S_k(h) - S_k(0)), undiscounted
+// (horizons for risk are days to weeks). Writing by path index lets threads fill
+// disjoint slices of one buffer without changing any value.
+inline void simulate_pnl(const CorrelatedGbm& model, const Portfolio& pf, std::uint64_t seed,
+                         std::uint64_t first, std::uint64_t last, std::span<double> out) {
+  const std::size_t n = model.size();
+  if (pf.quantity.size() != n)
+    throw std::invalid_argument("simulate_pnl: portfolio size does not match model");
+  if (last < first || out.size() != last - first)
+    throw std::invalid_argument("simulate_pnl: output size does not match path range");
+  const auto& assets = model.assets();
+  std::vector<double> prices(n);
+  for (std::uint64_t i = first; i < last; ++i) {
+    model.terminal_prices(seed, i, prices);
+    double pnl = 0.0;
+    for (std::size_t k = 0; k < n; ++k) pnl += pf.quantity[k] * (prices[k] - assets[k].spot);
+    out[i - first] = pnl;
+  }
+}
+
+}  // namespace mcr
