@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <numbers>
 
@@ -117,7 +118,7 @@ class PhiloxRng {
   std::array<std::uint32_t, 2> stream_;
   std::uint64_t block_ = 0;
   std::array<std::uint64_t, 2> buf_{};
-  int pos_ = 2;  // forces a refill on first use
+  std::size_t pos_ = 2;  // forces a refill on first use
   double spare_ = 0.0;
   bool has_spare_ = false;
 };
