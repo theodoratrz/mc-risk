@@ -21,6 +21,10 @@ add_library(mcr INTERFACE)
 add_library(mcr::mcr ALIAS mcr)
 target_include_directories(mcr INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(mcr INTERFACE cxx_std_20)
+# Code paths that must give the same bits need every multiply-add to be fused
+# or not by the source (math::muladd), not by the compiler per site. See
+# mcr/fastmath.hpp.
+target_compile_options(mcr INTERFACE -ffp-contract=off)
 
 add_library(mcr_options INTERFACE)
 target_compile_options(mcr_options INTERFACE -Wall -Wextra -Wpedantic -Wshadow -Wconversion)

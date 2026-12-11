@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "mcr/black_scholes.hpp"
+#include "mcr/fastmath.hpp"
 #include "mcr/moments.hpp"
 #include "mcr/parallel.hpp"
 #include "mcr/philox.hpp"
@@ -40,8 +41,8 @@ struct McResult {
 
 // Exact GBM step S(t) = S(0) exp((mu - sigma^2/2) t + sigma sqrt(t) z), split into
 // three helpers. Every engine goes through these, so the same inputs give the
-// same floating-point expressions (including any FMA contraction the compiler
-// applies) and a one-asset path is bit-identical across engines.
+// same floating-point operations (fused exactly where math::muladd fuses) and a
+// one-asset path is bit-identical across engines.
 [[nodiscard]] inline double gbm_drift_term(double mu, double vol, double t) noexcept {
   return (mu - 0.5 * vol * vol) * t;
 }
@@ -50,7 +51,7 @@ struct McResult {
 }
 [[nodiscard]] inline double gbm_step(double spot, double drift_term, double vol_term,
                                      double z) noexcept {
-  return spot * std::exp(drift_term + vol_term * z);
+  return spot * std::exp(math::muladd(vol_term, z, drift_term));
 }
 
 // Accumulate discounted payoffs for paths [first, last) into `acc`.

@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "mcr/fastmath.hpp"
 #include "mcr/gbm.hpp"
 #include "mcr/linalg.hpp"
 #include "mcr/parallel.hpp"
@@ -65,7 +66,7 @@ class CorrelatedGbm {
     // up, every entry it reads is still an untouched z.
     for (std::size_t k = n; k-- > 0;) {
       double x = 0.0;
-      for (std::size_t j = 0; j <= k; ++j) x += chol_(k, j) * out[j];
+      for (std::size_t j = 0; j <= k; ++j) x = math::muladd(chol_(k, j), out[j], x);
       out[k] = x;
     }
     for (std::size_t k = 0; k < n; ++k)
@@ -131,7 +132,8 @@ inline void simulate_pnl(const CorrelatedGbm& model, const Portfolio& pf, std::u
   for (std::uint64_t i = first; i < last; ++i) {
     model.terminal_prices(seed, i, prices);
     double pnl = 0.0;
-    for (std::size_t k = 0; k < n; ++k) pnl += pf.quantity[k] * (prices[k] - assets[k].spot);
+    for (std::size_t k = 0; k < n; ++k)
+      pnl = math::muladd(pf.quantity[k], prices[k] - assets[k].spot, pnl);
     out[i - first] = pnl;
   }
 }

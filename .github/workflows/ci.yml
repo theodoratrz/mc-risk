@@ -7,7 +7,7 @@ on:
 
 jobs:
   release:
-    name: Release (${{ matrix.compiler }})
+    name: Release (${{ matrix.compiler }}${{ matrix.native == 'ON' && ', native' || '' }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -15,8 +15,15 @@ jobs:
         include:
           - compiler: gcc
             cxx: g++
+            native: OFF
           - compiler: clang
             cxx: clang++
+            native: OFF
+          # -march=native turns on FMA, so math::muladd takes the std::fma path
+          # on x86 too (the default x86-64 baseline has no FMA).
+          - compiler: gcc
+            cxx: g++
+            native: ON
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
@@ -26,6 +33,7 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DMCR_NATIVE=${{ matrix.native }}
       - name: Build (library, tests, benchmarks)
         run: cmake --build build
       - name: Test
