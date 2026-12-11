@@ -159,6 +159,26 @@ static void BM_RiskAntithetic(benchmark::State& st) {
 }
 BENCHMARK(BM_RiskAntithetic)->ArgsProduct({{0, 1}, {1, 10, 50}})->Unit(benchmark::kMillisecond);
 
+// Risk report at 99%, one thread, 1M paths: plain (arg 0 = 0) or importance
+// sampled (1), for arg 1 assets. Importance sampling also writes a weight per
+// path and brackets the weighted quantile instead of selecting it; the time
+// ratio times the variance ratio (README) is its efficiency gain.
+static void BM_RiskImportance(benchmark::State& st) {
+  const auto n_assets = static_cast<std::size_t>(st.range(1));
+  constexpr std::uint64_t kPaths = 1'000'000;
+  const auto model = equicorrelated_model(n_assets);
+  const mcr::Portfolio pf{std::vector<double>(n_assets, 1.0)};
+  const double conf[] = {0.99};
+  mcr::RiskOptions opt;
+  opt.importance_sampling = st.range(0) == 1;
+  for (auto _ : st) {
+    auto r = mcr::simulate_risk(model, pf, kPaths, 42, conf, nullptr, opt);
+    benchmark::DoNotOptimize(r);
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // paths/sec
+}
+BENCHMARK(BM_RiskImportance)->ArgsProduct({{0, 1}, {1, 10, 50}})->Unit(benchmark::kMillisecond);
+
 // ---- threading ----
 // Arg = pool size (0 = no pool). Wall-clock time: CPU time of the main thread
 // would hide the workers.

@@ -14,7 +14,9 @@ give bit-identical results for any thread count. The pricer has antithetic
 sampling and a control variate, together 2.6x to 265x more efficient than plain
 sampling depending on the option. The risk report has antithetic sampling too:
 it makes the P&L mean 15x to 21x more precise for short horizons and values
-about 1.4x faster, but does not narrow VaR or CVaR.
+about 1.4x faster, but does not narrow VaR or CVaR. Importance sampling does:
+on a 10-asset book it is about 33x more efficient for VaR at 99% and 230x at
+99.9%, and more again for CVaR.
 
 ## Design
 
@@ -94,9 +96,29 @@ about 1.4x faster, but does not narrow VaR or CVaR.
   exponentials and the portfolio are paid twice. VaR and CVaR are taken over all
   `2n` values. The P&L mean's standard error is computed from the `n` pair means,
   which are independent, while the values within a pair are not.
+- **Importance sampling for VaR/CVaR** (`RiskOptions::importance_sampling`;
+  `MeanShift`, `loss_shift`, `simulate_pnl_shifted` in `mcr/multi_gbm.hpp`;
+  `weighted_tail_risks` in `mcr/risk.hpp`): each path draws `z + theta` instead
+  of `z` and carries the likelihood ratio `W = exp(-theta . z - |theta|^2 / 2)`.
+  `theta` points against the gradient of the P&L at `z = 0` (so it adapts to
+  long and short positions and correlations), with length `Phi^-1(alpha)` of
+  the deepest confidence requested: for one asset that centres the paths
+  exactly on VaR, for a linear book to first order. The kernel works on
+  `w = L z`, so the shift is a precomputed `L theta` added per asset and
+  `theta . z` is a dot product with a precomputed `L^-T theta`; the cost per
+  path is one exp and 2 multiply-adds per asset. The tail comes from the
+  weighted CDF `F(x) = (1/n) sum W_i 1{x_i <= x}`: VaR where it reaches
+  `1 - alpha`, CVaR the mean over exactly that much mass. Half the shifted
+  paths are in the tail, so instead of a selection, a fixed sample brackets VaR
+  (where its own `F` is within 10% of `1 - alpha`), one parallel pass sums the
+  weight below the bracket, and only the few percent inside are sorted; if VaR
+  is not in the bracket it falls back to the whole sample. The P&L moments are
+  left empty: weighted estimates of them are hundreds of times noisier than a
+  plain run's.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
-  inverse normal CDF (Wichura AS241).
+  inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
+  the importance-sampling shift is platform-independent).
 
 ## Build and test
 
@@ -164,8 +186,19 @@ TSan, plus GCC with `-march=native` for the FMA path on x86
   mean's spread shrinks as expected, the tail's does not, and the reported mean
   SE is honest; odd counts and short buffers are rejected; bit-identical across
   thread counts
-- Golden values: price, P&L moments, VaR and CVaR bits recorded on ARM64 for
-  both FMA settings, checked on x86-64 in CI
+- Importance sampling: shifted paths and weights match a one-path reference;
+  a zero shift gives the plain paths bit for bit with weights of exactly 1;
+  `loss_shift` has the requested length and points down the P&L gradient;
+  `E[W] = 1` and `E[W P&L]` is the exact mean, within 4 SE; the weighted tail
+  matches a hand-computed example and a full sort (with and without a pool, and
+  when an adversarial sample makes the bracket miss); unit weights give
+  `tail_risk`'s VaR bit for bit; one asset long and short at 99% to 99.99%
+  within 0.4% of the closed form; a 10-asset book matches a 16M-path plain run;
+  over 200 runs the VaR spread is >8x and the CVaR spread >15x smaller than
+  plain, around the exact values; bit-identical across thread counts
+- Golden values: price, P&L moments, VaR and CVaR bits (plain, and
+  importance-sampled at 99.9%) recorded on ARM64 for both FMA settings,
+  checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
   p = 1e-300 to 1 - 1e-10
 
@@ -239,7 +272,41 @@ nearly linear in `z`, and the pair cancels the linear part. Over one year at
 60% vol it shrinks only 1.6x. The spread of VaR and CVaR changes by -10% to +5%,
 within noise: the tail is one-sided, and the partner of a tail loss is almost
 never in the tail, so the pairing tells the quantile little. For VaR the gain is
-the speed alone; importance sampling is the tool there. The plain risk path is unchanged in speed (within 1%).
+the speed alone; importance sampling is the tool there. The plain risk path is
+unchanged in speed (within 1%).
+
+Importance-sampled risk report, one thread, 1M paths, 99%:
+
+| Assets | Plain | Importance sampled | Time ratio |
+|---|---|---|---|
+| 1 | 9.15 ms | 17.8 ms | 0.51x |
+| 10 | 50.2 ms | 60.3 ms | 0.83x |
+| 50 | 315 ms | 336 ms | 0.94x |
+
+The extra time is the weighted tail (about 8 ms per 1M paths: sorting the
+65k-value sample that brackets VaR, the split pass and the bracket's sort), a
+fixed cost that matters only when paths are cheap. Spread of 200 runs of 20k
+paths each, plain over importance sampled, as a variance ratio, and the
+efficiency gain (variance ratio x time ratio) in brackets. Long 100 units of one
+asset (vol 30%), and a 10-asset book long 7 and short 3 (vols 15% to 42%,
+correlation 0.3), both over 10 days:
+
+| Confidence | 1 asset, VaR | 1 asset, CVaR | 10 assets, VaR | 10 assets, CVaR |
+|---|---|---|---|---|
+| 95% | 9x (4.6x) | 26x (13x) | 10x (8.3x) | 28x (23x) |
+| 99% | 36x (19x) | 127x (65x) | 40x (33x) | 134x (112x) |
+| 99.9% | 271x (140x) | 998x (510x) | 276x (230x) | 1143x (950x) |
+| 99.99% | 2800x (1400x) | 8100x (4100x) | 2400x (2000x) | 7900x (6600x) |
+
+Each ratio is uncertain by about 15% (200 runs). The gain grows with the
+confidence because plain sampling sees only `n (1 - alpha)` tail paths, 2 of
+20k at 99.99%, while the shifted run puts about half its paths there. CVaR
+gains more than VaR: it averages over all of them. The importance-sampled
+means agree with the exact values to within their error at every level; plain
+sampling at 99.99% is biased (2013 against an exact 1982) as well as noisy.
+Each run here uses the shift for its own confidence; one report at several
+confidences uses the deepest one's, which costs the shallower ones some of
+their gain.
 
 Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
 serial path with no pool):
@@ -260,8 +327,8 @@ uninitialised for the workers to fill and filters the tail in parallel.
 
 Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 `baseline` is an earlier run of its first three rows, within 5%),
-`step2-threads`, `step3-simd`, `step4-variance-reduction` and
-`step4-risk-antithetic`.
+`step2-threads`, `step3-simd`, `step4-variance-reduction`,
+`step4-risk-antithetic` and `step4-risk-importance`.
 
 ## Known inefficiencies
 
@@ -274,6 +341,12 @@ Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
   (fixed trip counts vectorise better; it is under 0.4% of a 16384-path chunk).
 - `simulate_pnl` allocates one SoA price buffer per call (per chunk, with a
   pool); it does not show in profiles.
+- Importance sampling keeps a weight per path as well (16 bytes per path), and
+  sorts its 65k-value bracketing sample on one thread (about 3 ms).
+- The importance-sampling shift is fixed by the linearised P&L. For a book
+  whose losses are far from linear in `z` (options, or a hedged book whose
+  loss comes from several directions) a single shift can miss part of the
+  tail; that would need a mixture of shifts or an optimised one.
 
 ## Roadmap
 
@@ -281,7 +354,6 @@ Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 2. Thread pool with deterministic chunked reduction (TSan clean): done
 3. SoA layout, SIMD pass, profile-guided speedups: done (arena allocator
    measured and dropped: allocation does not show in profiles)
-4. Variance reduction (antithetic, control variates) with measured gains: done
-   for the pricer and the risk report (antithetic); importance sampling for
-   VaR/CVaR next
+4. Variance reduction (antithetic, control variates, importance sampling) with
+   measured gains: done
 5. Optional: CUDA backend, distributed shard runner with retry
