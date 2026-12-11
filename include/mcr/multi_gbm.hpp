@@ -20,7 +20,9 @@
 
 #include "mcr/gbm.hpp"
 #include "mcr/linalg.hpp"
+#include "mcr/parallel.hpp"
 #include "mcr/philox.hpp"
+#include "mcr/thread_pool.hpp"
 
 namespace mcr {
 
@@ -106,15 +108,24 @@ struct Portfolio {
 };
 
 // out[i - first] = P&L of path i = sum_k q_k (S_k(h) - S_k(0)), undiscounted
-// (horizons for risk are days to weeks). Writing by path index lets threads fill
-// disjoint slices of one buffer without changing any value.
+// (horizons for risk are days to weeks). Every value depends only on (seed, i), so
+// with a pool the threads fill disjoint slices of `out` and produce the same bits.
 inline void simulate_pnl(const CorrelatedGbm& model, const Portfolio& pf, std::uint64_t seed,
-                         std::uint64_t first, std::uint64_t last, std::span<double> out) {
+                         std::uint64_t first, std::uint64_t last, std::span<double> out,
+                         ThreadPool* pool = nullptr) {
   const std::size_t n = model.size();
   if (pf.quantity.size() != n)
     throw std::invalid_argument("simulate_pnl: portfolio size does not match model");
   if (last < first || out.size() != last - first)
     throw std::invalid_argument("simulate_pnl: output size does not match path range");
+  if (pool != nullptr) {
+    for_each_chunk(pool, last - first, [&](std::uint64_t, PathRange r) {
+      simulate_pnl(model, pf, seed, first + r.first, first + r.last,
+                   out.subspan(static_cast<std::size_t>(r.first),
+                               static_cast<std::size_t>(r.last - r.first)));
+    });
+    return;
+  }
   const auto& assets = model.assets();
   std::vector<double> prices(n);
   for (std::uint64_t i = first; i < last; ++i) {

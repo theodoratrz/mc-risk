@@ -12,6 +12,7 @@
 #include "mcr/gbm.hpp"
 #include "mcr/linalg.hpp"
 #include "mcr/multi_gbm.hpp"
+#include "mcr/parallel.hpp"
 #include "mcr/risk.hpp"
 #include "mcr/risk_analytic.hpp"
 
@@ -122,7 +123,7 @@ TEST(TailRisk, IndependentOfInputOrder) {
   }
 }
 
-TEST(SimulateRisk, MomentsArePathOrderAndConfidenceOrderDoesNotMatter) {
+TEST(SimulateRisk, MomentsAreChunkedInPathOrderAndConfidenceOrderDoesNotMatter) {
   const mcr::CorrelatedGbm model({{100.0, 0.05, 0.25}, {40.0, 0.02, 0.4}},
                                  mcr::Matrix::identity(2), 5.0 / 252.0);
   const mcr::Portfolio pf{{10.0, -15.0}};
@@ -133,10 +134,16 @@ TEST(SimulateRisk, MomentsArePathOrderAndConfidenceOrderDoesNotMatter) {
   expect_same_tail(a.tails[0], b.tails[1]);
   expect_same_tail(a.tails[1], b.tails[0]);
 
+  // Reference: Welford over each chunk in path order, chunks merged in order.
   std::vector<double> pnl(kPaths);
   mcr::simulate_pnl(model, pf, 4, 0, kPaths, pnl);
   mcr::Moments path_order;
-  for (double v : pnl) path_order.add(v);
+  for (std::uint64_t c = 0; c < mcr::chunk_count(kPaths); ++c) {
+    const auto r = mcr::chunk_range(c, kPaths);
+    mcr::Moments part;
+    for (std::uint64_t i = r.first; i < r.last; ++i) part.add(pnl[i]);
+    path_order.merge(part);
+  }
   for (const auto* r : {&a, &b}) {
     EXPECT_EQ(r->pnl.count(), kPaths);
     EXPECT_TRUE(same_bits(r->pnl.mean(), path_order.mean()));

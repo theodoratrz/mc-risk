@@ -1,8 +1,8 @@
 #pragma once
 // Single-asset GBM Monte Carlo pricer for European payoffs.
-// Path i draws from Philox stream i, so the result depends only on (seed, n_paths),
-// never on evaluation order. That property is what the multithreaded runner
-// will rely on.
+// Path i draws from Philox stream i, and the reduction over paths is chunked in a
+// fixed order (mcr/parallel.hpp), so the result depends only on (seed, n_paths):
+// it is bit-identical with or without a thread pool, for any pool size.
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,9 @@
 
 #include "mcr/black_scholes.hpp"
 #include "mcr/moments.hpp"
+#include "mcr/parallel.hpp"
 #include "mcr/philox.hpp"
+#include "mcr/thread_pool.hpp"
 
 namespace mcr {
 
@@ -65,11 +67,18 @@ void accumulate_gbm(const bs::Params& m, const P& payoff, std::uint64_t seed,
   }
 }
 
+// pool == nullptr runs on the calling thread; the result bits are the same.
 template <Payoff P>
 [[nodiscard]] McResult price_gbm(const bs::Params& m, const P& payoff, std::uint64_t n_paths,
-                                 std::uint64_t seed) {
-  Moments acc;
-  accumulate_gbm(m, payoff, seed, 0, n_paths, acc);
+                                 std::uint64_t seed, ThreadPool* pool = nullptr) {
+  const Moments acc = reduce_chunks<Moments>(
+      pool, n_paths,
+      [&](PathRange r) {
+        Moments local;
+        accumulate_gbm(m, payoff, seed, r.first, r.last, local);
+        return local;
+      },
+      [](Moments& total, const Moments& part) { total.merge(part); });
   return {acc.mean(), acc.std_error(), acc.count()};
 }
 

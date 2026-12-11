@@ -8,8 +8,9 @@
 //
 // Determinism: tail_risk depends only on the multiset of P&L values, not on
 // their order, so it is bit-identical however the buffer was produced or
-// reordered. simulate_risk computes the P&L moments in path order before any
-// reordering.
+// reordered. simulate_risk computes the P&L moments with the fixed chunked
+// reduction of mcr/parallel.hpp before any reordering, so the whole report is
+// bit-identical for any thread count.
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,8 @@
 
 #include "mcr/moments.hpp"
 #include "mcr/multi_gbm.hpp"
+#include "mcr/parallel.hpp"
+#include "mcr/thread_pool.hpp"
 
 namespace mcr {
 
@@ -69,19 +72,32 @@ struct TailRisk {
 }
 
 struct RiskReport {
-  Moments pnl;                  // accumulated in path order
+  Moments pnl;                  // per-chunk in path order, chunks merged in order
   std::vector<TailRisk> tails;  // one per requested confidence, in request order
 };
 
 // Simulates n_paths of portfolio P&L and measures them. Holds all P&L samples
-// in memory (8 bytes per path) because the quantile needs them.
+// in memory (8 bytes per path) because the quantile needs them. With a pool the
+// simulation and the moments run in parallel; the VaR/CVaR selection is still
+// single-threaded.
 [[nodiscard]] inline RiskReport simulate_risk(const CorrelatedGbm& model, const Portfolio& pf,
                                               std::uint64_t n_paths, std::uint64_t seed,
-                                              std::span<const double> confidences) {
+                                              std::span<const double> confidences,
+                                              ThreadPool* pool = nullptr) {
   std::vector<double> pnl(n_paths);
-  simulate_pnl(model, pf, seed, 0, n_paths, pnl);
+  const std::span<double> all(pnl);
   RiskReport report;
-  for (double v : pnl) report.pnl.add(v);
+  report.pnl = reduce_chunks<Moments>(
+      pool, n_paths,
+      [&](PathRange r) {
+        const auto slice = all.subspan(static_cast<std::size_t>(r.first),
+                                       static_cast<std::size_t>(r.last - r.first));
+        simulate_pnl(model, pf, seed, r.first, r.last, slice);
+        Moments local;
+        for (double v : slice) local.add(v);
+        return local;
+      },
+      [](Moments& total, const Moments& part) { total.merge(part); });
   report.tails.reserve(confidences.size());
   for (double c : confidences) report.tails.push_back(tail_risk(pnl, c));
   return report;
