@@ -1,0 +1,60 @@
+// Golden values: exact result bits, recorded on Apple ARM64 (Apple Clang 21).
+//
+// The simulation uses only correctly rounded IEEE operations (+ - * / sqrt and,
+// where math::muladd fuses, fma): no libm calls, no compiler-chosen contraction.
+// So the bits should depend only on whether muladd fuses, not on the CPU,
+// operating system, compiler or optimisation level. CI checks the fused set on
+// x86-64 with -march=native and the unfused set on the x86-64 baseline; the
+// unfused set was recorded on ARM64 with -DMCR_NO_FMA.
+
+#include <gtest/gtest.h>
+
+#include <cstring>
+
+#include "mcr/fastmath.hpp"
+#include "mcr/gbm.hpp"
+#include "mcr/linalg.hpp"
+#include "mcr/multi_gbm.hpp"
+#include "mcr/risk.hpp"
+
+namespace {
+
+struct Golden {
+  double price, std_error;              // price_gbm
+  double pnl_mean, pnl_variance;        // simulate_risk moments
+  double var99, cvar99;                 // simulate_risk tail at 99%
+};
+
+constexpr Golden kFused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238bcp+1,
+                           0x1.912d2d2f1d19fp+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7};
+constexpr Golden kUnfused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238b9p+1,
+                             0x1.912d2d2f1d19ep+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7};
+
+void expect_bits(double got, double want, const char* what) {
+  EXPECT_EQ(std::memcmp(&got, &want, sizeof got), 0)
+      << what << ": got " << std::hexfloat << got << ", recorded " << want;
+}
+
+}  // namespace
+
+TEST(Golden, ResultBitsMatchTheRecordedOnes) {
+  const Golden& want = mcr::math::kFusedMulAdd ? kFused : kUnfused;
+
+  const mcr::bs::Params p{100.0, 105.0, 0.03, 0.25, 0.75};
+  const auto c = mcr::price_gbm(p, mcr::CallPayoff{p.strike}, 300'000, 2024);
+  expect_bits(c.price, want.price, "price");
+  expect_bits(c.std_error, want.std_error, "std_error");
+
+  mcr::Matrix rho(3, 3);
+  const double r[3][3] = {{1.0, 0.6, -0.3}, {0.6, 1.0, 0.2}, {-0.3, 0.2, 1.0}};
+  for (std::size_t i = 0; i < 3; ++i)
+    for (std::size_t j = 0; j < 3; ++j) rho(i, j) = r[i][j];
+  const mcr::CorrelatedGbm model({{100.0, 0.05, 0.25}, {40.0, 0.02, 0.4}, {250.0, 0.08, 0.15}},
+                                 rho, 10.0 / 252.0);
+  const double conf[] = {0.99};
+  const auto rep = mcr::simulate_risk(model, mcr::Portfolio{{10.0, -25.0, 3.0}}, 300'000, 2024, conf);
+  expect_bits(rep.pnl.mean(), want.pnl_mean, "pnl mean");
+  expect_bits(rep.pnl.variance(), want.pnl_variance, "pnl variance");
+  expect_bits(rep.tails[0].var, want.var99, "VaR 99%");
+  expect_bits(rep.tails[0].cvar, want.cvar99, "CVaR 99%");
+}
