@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <thread>
 #include <vector>
 
 #include "mcr/gbm.hpp"
@@ -9,6 +11,7 @@
 #include "mcr/multi_gbm.hpp"
 #include "mcr/philox.hpp"
 #include "mcr/risk.hpp"
+#include "mcr/thread_pool.hpp"
 
 static void BM_PhiloxBlock(benchmark::State& st) {
   mcr::Philox4x32::Counter c{0, 0, 0, 0};
@@ -96,3 +99,52 @@ static void BM_TailRisk(benchmark::State& st) {
   st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(n));  // samples/sec
 }
 BENCHMARK(BM_TailRisk)->Arg(10'000'000)->Unit(benchmark::kMillisecond);
+
+// ---- threading ----
+// Arg = pool size (0 = no pool). Wall-clock time: CPU time of the main thread
+// would hide the workers.
+
+namespace {
+
+std::unique_ptr<mcr::ThreadPool> make_pool(std::int64_t threads) {
+  if (threads == 0) return nullptr;
+  return std::make_unique<mcr::ThreadPool>(static_cast<std::size_t>(threads));
+}
+
+void thread_args(benchmark::internal::Benchmark* b) {
+  const auto hw = static_cast<std::int64_t>(std::max(1u, std::thread::hardware_concurrency()));
+  b->Arg(0);
+  for (std::int64_t t = 1; t < hw; t *= 2) b->Arg(t);
+  b->Arg(hw);
+}
+
+}  // namespace
+
+// 10M paths so even the full pool has ~60 chunks per thread.
+static void BM_GbmCallThreads(benchmark::State& st) {
+  const mcr::bs::Params p{100.0, 100.0, 0.05, 0.20, 1.0};
+  constexpr std::uint64_t kPaths = 10'000'000;
+  const auto pool = make_pool(st.range(0));
+  for (auto _ : st) {
+    auto r = mcr::price_gbm(p, mcr::CallPayoff{p.strike}, kPaths, 42, pool.get());
+    benchmark::DoNotOptimize(r);
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // paths/sec
+}
+BENCHMARK(BM_GbmCallThreads)->Apply(thread_args)->UseRealTime()->Unit(benchmark::kMillisecond);
+
+// Full risk report, 10 assets, 2M paths: parallel simulation + moments, then the
+// single-threaded VaR/CVaR selection at 99%.
+static void BM_SimulateRiskThreads(benchmark::State& st) {
+  constexpr std::uint64_t kPaths = 2'000'000;
+  const auto model = equicorrelated_model(10);
+  const mcr::Portfolio pf{std::vector<double>(10, 1.0)};
+  const double conf[] = {0.99};
+  const auto pool = make_pool(st.range(0));
+  for (auto _ : st) {
+    auto r = mcr::simulate_risk(model, pf, kPaths, 42, conf, pool.get());
+    benchmark::DoNotOptimize(r);
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // paths/sec
+}
+BENCHMARK(BM_SimulateRiskThreads)->Apply(thread_args)->UseRealTime()->Unit(benchmark::kMillisecond);
