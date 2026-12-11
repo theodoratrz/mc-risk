@@ -77,6 +77,23 @@ TEST(Determinism, PriceGbmIsBitIdenticalForAnyThreadCount) {
   }
 }
 
+TEST(Determinism, VarianceReductionIsBitIdenticalForAnyThreadCount) {
+  const mcr::bs::Params p{100.0, 95.0, 0.02, 0.35, 0.75};
+  for (const mcr::McOptions o : {mcr::McOptions{true, false}, mcr::McOptions{false, true},
+                                 mcr::McOptions{true, true}}) {
+    for (std::uint64_t n : {std::uint64_t{2}, 2 * mcr::kPathsPerChunk + 2, 20 * mcr::kPathsPerChunk + 778}) {
+      const auto ref = mcr::price_gbm(p, mcr::PutPayoff{p.strike}, n, 13, nullptr, o);
+      for (auto& pool : pools()) {
+        const auto r = mcr::price_gbm(p, mcr::PutPayoff{p.strike}, n, 13, pool.get(), o);
+        const std::size_t threads = pool ? pool->size() : 0;
+        EXPECT_TRUE(same_bits(r.price, ref.price)) << threads << " threads, n=" << n;
+        EXPECT_TRUE(same_bits(r.std_error, ref.std_error)) << threads << " threads, n=" << n;
+        EXPECT_TRUE(same_bits(r.cv_beta, ref.cv_beta)) << threads << " threads, n=" << n;
+      }
+    }
+  }
+}
+
 TEST(Determinism, PriceGbmIsStableAcrossRepeatedThreadedRuns) {
   const mcr::bs::Params p{100.0, 100.0, 0.05, 0.2, 1.0};
   mcr::ThreadPool pool(8);
