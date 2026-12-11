@@ -80,6 +80,45 @@ struct Block128 {
           static_cast<std::uint64_t>(o[2]) | (static_cast<std::uint64_t>(o[3]) << 32)};
 }
 
+// philox_block for N consecutive streams [first, first + N) at once, written as
+// a structure of arrays: rounds in the outer loop, streams in the inner one, so
+// the compiler vectorises the 32x32->64 multiplies across streams. Bit-identical
+// to N calls of philox_block (tested). It needs enough independent streams to
+// hide the 10-round dependency chain: on Apple M-series N = 64 is 2x faster than
+// philox_block, while N = 16 is slower.
+template <std::size_t N>
+void philox_blocks(std::uint64_t seed, std::uint64_t first, std::uint64_t block,
+                   std::uint64_t* lo, std::uint64_t* hi) noexcept {
+  std::uint32_t c0[N], c1[N], c2[N], c3[N];
+  for (std::size_t j = 0; j < N; ++j) {
+    const std::uint64_t s = first + j;
+    c0[j] = static_cast<std::uint32_t>(block);
+    c1[j] = static_cast<std::uint32_t>(block >> 32);
+    c2[j] = static_cast<std::uint32_t>(s);
+    c3[j] = static_cast<std::uint32_t>(s >> 32);
+  }
+  std::uint32_t k0 = static_cast<std::uint32_t>(seed);
+  std::uint32_t k1 = static_cast<std::uint32_t>(seed >> 32);
+  for (int r = 0; r < Philox4x32::kRounds; ++r) {
+    for (std::size_t j = 0; j < N; ++j) {
+      const std::uint64_t p0 = std::uint64_t{Philox4x32::kM0} * c0[j];
+      const std::uint64_t p1 = std::uint64_t{Philox4x32::kM1} * c2[j];
+      const auto n0 = static_cast<std::uint32_t>(p1 >> 32) ^ c1[j] ^ k0;
+      const auto n2 = static_cast<std::uint32_t>(p0 >> 32) ^ c3[j] ^ k1;
+      c1[j] = static_cast<std::uint32_t>(p1);
+      c3[j] = static_cast<std::uint32_t>(p0);
+      c0[j] = n0;
+      c2[j] = n2;
+    }
+    k0 += Philox4x32::kW0;
+    k1 += Philox4x32::kW1;
+  }
+  for (std::size_t j = 0; j < N; ++j) {
+    lo[j] = static_cast<std::uint64_t>(c0[j]) | (static_cast<std::uint64_t>(c1[j]) << 32);
+    hi[j] = static_cast<std::uint64_t>(c2[j]) | (static_cast<std::uint64_t>(c3[j]) << 32);
+  }
+}
+
 // Uniform on (0, 1] from the top 53 bits; never 0, so log() is safe.
 [[nodiscard]] constexpr double to_unit_open0(std::uint64_t x) noexcept {
   return static_cast<double>((x >> 11) + 1) * 0x1.0p-53;

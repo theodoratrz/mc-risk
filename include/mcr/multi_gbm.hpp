@@ -67,26 +67,22 @@ class CorrelatedGbm {
                              std::span<double> out) const noexcept {
     const std::size_t na = assets_.size();
     // Normals: block b of each path's stream gives z_{2b} (cos) and z_{2b+1} (sin).
-    double u1[kBatch];
-    double u2[kBatch];
+    std::uint64_t lo[kBatch];
+    std::uint64_t hi[kBatch];
     for (std::size_t k = 0; k < na; k += 2) {
-      for (std::size_t j = 0; j < kBatch; ++j) {
-        const Block128 b = philox_block(seed, first + j, k / 2);
-        u1[j] = to_unit_open0(b.lo);
-        u2[j] = to_unit(b.hi);
-      }
+      philox_blocks<kBatch>(seed, first, k / 2, lo, hi);
       double* zc = &out[k * kBatch];
       if (k + 1 < na) {
         double* zs = &out[(k + 1) * kBatch];
         for (std::size_t j = 0; j < kBatch; ++j) {
-          const double r = box_muller_radius(u1[j]);
-          const math::SinCos a = box_muller_angle(u2[j]);
+          const double r = box_muller_radius(to_unit_open0(lo[j]));
+          const math::SinCos a = box_muller_angle(to_unit(hi[j]));
           zc[j] = r * a.cos;
           zs[j] = r * a.sin;
         }
       } else {
         for (std::size_t j = 0; j < kBatch; ++j)
-          zc[j] = box_muller_radius(u1[j]) * box_muller_angle(u2[j]).cos;
+          zc[j] = box_muller_radius(to_unit_open0(lo[j])) * box_muller_angle(to_unit(hi[j])).cos;
       }
     }
     correlate_in_place(out);

@@ -84,6 +84,22 @@ TEST(Philox, AdjacentStreamsUncorrelated) {
   EXPECT_NEAR(sab / n, 0.0, 5.0 / std::sqrt(static_cast<double>(n)));
 }
 
+TEST(Philox, BlocksMatchOneBlockAtATime) {
+  // Streams crossing a 32-bit boundary, several block indices and seeds.
+  constexpr std::size_t kN = 64;
+  std::uint64_t lo[kN], hi[kN];
+  for (std::uint64_t seed : {std::uint64_t{0}, std::uint64_t{42}, ~std::uint64_t{0}})
+    for (std::uint64_t first : {std::uint64_t{0}, (std::uint64_t{1} << 32) - 30, std::uint64_t{1} << 50})
+      for (std::uint64_t block : {std::uint64_t{0}, std::uint64_t{3}, std::uint64_t{1} << 33}) {
+        mcr::philox_blocks<kN>(seed, first, block, lo, hi);
+        for (std::size_t j = 0; j < kN; ++j) {
+          const auto b = mcr::philox_block(seed, first + j, block);
+          ASSERT_EQ(lo[j], b.lo) << seed << " " << first + j << " " << block;
+          ASSERT_EQ(hi[j], b.hi) << seed << " " << first + j << " " << block;
+        }
+      }
+}
+
 TEST(Philox, RngUsesPhiloxBlockSequence) {
   mcr::PhiloxRng rng(17, 99);
   for (std::uint64_t block = 0; block < 4; ++block) {

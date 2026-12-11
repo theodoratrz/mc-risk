@@ -66,10 +66,11 @@ inline constexpr std::size_t kBatch = 64;
 // fewer paths ignore the rest.
 inline void gbm_terminal_spots(double spot, double drift_term, double vol_term,
                                std::uint64_t seed, std::uint64_t first, double* out) noexcept {
-  for (std::size_t j = 0; j < kBatch; ++j) {
-    const Block128 b = philox_block(seed, first + j, 0);
-    out[j] = box_muller_radius(to_unit_open0(b.lo)) * box_muller_angle(to_unit(b.hi)).cos;
-  }
+  std::uint64_t lo[kBatch];
+  std::uint64_t hi[kBatch];
+  philox_blocks<kBatch>(seed, first, 0, lo, hi);
+  for (std::size_t j = 0; j < kBatch; ++j)
+    out[j] = box_muller_radius(to_unit_open0(lo[j])) * box_muller_angle(to_unit(hi[j])).cos;
   for (std::size_t j = 0; j < kBatch; ++j) out[j] = gbm_step(spot, drift_term, vol_term, out[j]);
 }
 
