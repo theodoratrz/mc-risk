@@ -2,13 +2,16 @@
 
 A C++20 Monte Carlo engine for pricing and portfolio risk, built around one
 design rule: **every result is a pure function of `(seed, path index)`**, so it is
-bit-reproducible regardless of thread count or scheduling.
+bit-reproducible regardless of thread count or scheduling, and (with no libm in
+the simulation) across CPUs, operating systems and compilers that agree on
+whether to use FMA.
 
 Status: early. A single-asset GBM pricer validated against Black-Scholes, and
 correlated multi-asset GBM with portfolio VaR and CVaR validated against exact
-lognormal closed forms. Both run on a thread pool and give bit-identical results
-for any thread count. Memory layout, SIMD and variance reduction are next (see
-roadmap).
+lognormal closed forms. Both run batched and vectorised on a thread pool, about
+4.4x the single-thread speed of the first version (1 and 50 assets alike), and
+give bit-identical results for any thread count. Variance reduction
+is next (see roadmap).
 
 ## Design
 
@@ -16,6 +19,30 @@ roadmap).
   Random123 paper and checked against its reference vectors with `static_assert`.
   Path `i` uses stream `i`, so there is no shared RNG state to synchronise.
 - **Box-Muller normals** from 53-bit uniforms (tails reach roughly 8 sigma).
+- **Batched SoA kernels** (`mcr/gbm.hpp`, `mcr/multi_gbm.hpp`): paths go through
+  in batches of 64, one stage at a time across the batch (Philox blocks,
+  Box-Muller, `L z`, exp, payoff), so the CPU overlaps independent paths instead
+  of waiting on one path's dependency chain, and the compiler vectorises each
+  stage. Philox runs in structure-of-arrays form (`philox_blocks`), rounds outside
+  and streams inside, which vectorises the 32x32->64 multiplies. A path's values
+  are the same as from the one-path-at-a-time `PhiloxRng` / `terminal_prices`
+  reference, bit for bit (tested).
+- **Own vectorisable math** (`mcr/fastmath.hpp`): branch-free `log`, `exp` and
+  `sincos(2 pi u)` using fdlibm's polynomials, with no calls or tables, so loops
+  that use them vectorise. libm calls were about two thirds of the batched
+  kernel's time. `sincos_2pi` reduces exactly (on `u`, before multiplying by
+  2 pi), so it is right at multiples of pi where `sin(2 * pi * u)` is not. All
+  three are within 1 ulp of libm on the tested ranges.
+- **Explicit FMA policy**: the library builds with `-ffp-contract=off` and fuses
+  exactly where `math::muladd` does (`std::fma` on FMA hardware, `a * b + c`
+  otherwise). With the compiler's default, whether `x += a * b` became an FMA was
+  up to the backend at each site, and the batch kernel and the one-path reference
+  rounded differently on some paths. Since every remaining operation is a
+  correctly rounded IEEE one, result bits depend only on that FMA choice; golden
+  tests pin them for both settings.
+- **Lane-parallel Welford** (`LaneMoments`): value k goes to lane k mod 8 and the
+  lanes merge in order, which removes the serial divide chain of a single
+  accumulator.
 - **Mergeable accumulators** (`mcr/moments.hpp`): Welford with a parallel merge, so
   per-thread chunks can be combined in a fixed order.
 - **Thread pool** (`mcr/thread_pool.hpp`): fixed size, one blocking
@@ -41,6 +68,10 @@ roadmap).
   are not off by one (`1e6 * (1 - 0.99)` is 10000.00000000001 in double). The
   result depends only on the multiset of P&L values (exact order statistic plus
   a sorted tail sum), so it is bit-identical however the samples are ordered.
+  `tail_risks` uses that: it takes a pivot from a fixed sample just past the
+  deepest requested quantile, keeps the values at or below it (in parallel,
+  chunk by chunk) and selects over those, about 1.4% of the sample at 99%. Same
+  bits as a full selection; if the pivot ever falls short it does the full one.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
   inverse normal CDF (Wichura AS241).
@@ -56,12 +87,15 @@ cmake --build build
 # sanitizers
 cmake -S . -B build-asan -G Ninja -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
 cmake -S . -B build-tsan -G Ninja -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
+# the unfused muladd path on FMA hardware (what baseline x86-64 runs)
+cmake -S . -B build-nofma -G Ninja -DCMAKE_CXX_FLAGS=-DMCR_NO_FMA -DMCR_BUILD_BENCH=OFF
 ```
 
 ASan built by Apple Clang 17 hangs at startup on macOS 26 (in the runtime, before
 `main`), so the ASan runs happen on Linux. TSan works on macOS (Apple Clang 21).
 CI builds and tests with GCC and Clang in Release, under ASan+UBSan and under
-TSan (`.github/workflows/ci.yml`).
+TSan, plus GCC with `-march=native` for the FMA path on x86
+(`.github/workflows/ci.yml`).
 
 ## What the tests check
 
@@ -89,65 +123,94 @@ TSan (`.github/workflows/ci.yml`).
 - `price_gbm`, `simulate_pnl` and `simulate_risk` (moments, VaR, CVaR) are
   bit-identical with no pool and with 1, 2, 3, 4 and 8 threads, at path counts
   on and around chunk boundaries; all of the above is TSan-clean
+- Batch kernels match the one-path reference bit for bit (1 to 13 assets, odd
+  and even); `philox_blocks` matches `philox_block`; `LaneMoments` is independent
+  of how values are split into calls
+- `log`, `exp` and `sincos_2pi` within 2 ulp of libm over 2M points each (1 ulp
+  observed), exact at quadrant points, correct at overflow, underflow,
+  subnormals, infinities and NaN
+- `tail_risks` equals `tail_risk` bit for bit: small and large samples, heavy
+  ties, a pivot forced too low, with and without a pool
+- Golden values: price, P&L moments, VaR and CVaR bits recorded on ARM64 for
+  both FMA settings, checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
   p = 1e-300 to 1 - 1e-10
 
 ## Benchmarks (Release `-O3`, no `-march=native`, mean of 5 repetitions)
 
-Single thread:
+Single thread, Apple A18 Pro (Mac17,5):
 
-| Benchmark | Apple A18 Pro (Mac17,5), Apple Clang 17 | same machine, Apple Clang 21 | 2-vCPU cloud VM, GCC 13 |
+| Benchmark | step 1, Apple Clang 17 | step 2, Apple Clang 21 | step 3 (batched, SIMD), Apple Clang 21 |
 |---|---|---|---|
-| Philox4x32-10 block | 7.0 ns (144M blocks/s) | 7.2 ns (142M blocks/s) | ~13 ns (~76M blocks/s) |
-| Standard normal | 14.9 ns (68M/s) | 13.8 ns (73M/s) | ~31 ns (~32M/s) |
-| GBM call, 1M paths | 27.6M paths/s | 27.9M paths/s | ~13.6M paths/s |
-| Correlated GBM P&L, 1 asset | 18.0M paths/s | 27.1M paths/s | not run |
-| Correlated GBM P&L, 10 assets | 4.09M paths/s | 5.18M paths/s | not run |
-| Correlated GBM P&L, 50 assets | 0.74M paths/s | 0.91M paths/s | not run |
-| VaR + CVaR at 99%, 10M samples | 73 ms (137M samples/s) | 68 ms (147M samples/s) | not run |
+| Philox4x32-10 block (latency-bound loop) | 7.0 ns | 7.2 ns | 6.8 ns |
+| Standard normal (`PhiloxRng::normal`) | 14.9 ns (68M/s) | 13.8 ns (73M/s) | 8.0 ns (125M/s) |
+| GBM call, 1M paths | 27.6M paths/s | 27.9M paths/s | 121M paths/s (4.3x) |
+| Correlated GBM P&L, 1 asset | 18.0M paths/s | 27.1M paths/s | 132M paths/s |
+| Correlated GBM P&L, 10 assets | 4.09M paths/s | 5.18M paths/s | 20.9M paths/s (4.0x) |
+| Correlated GBM P&L, 50 assets | 0.74M paths/s | 0.91M paths/s | 3.21M paths/s (3.5x) |
+| VaR + CVaR at 99%, 10M samples, full selection | 73 ms | 68 ms | 66 ms |
+| VaR + CVaR at 99%, 10M samples, `tail_risks` | | | 7.8 ms (8.5x) |
 
-The single-threaded multi-asset code did not change between the two Apple
-columns; the 1.3-1.5x on correlated P&L is the compiler upgrade.
+The ratios in the step 3 column are against step 2 (same compiler). Between
+steps 1 and 2 the multi-asset code did not change; that 1.3-1.5x is the compiler
+upgrade. A 2-vCPU cloud VM with GCC 13 ran the first three rows of step 1 at
+~13 ns, ~31 ns and ~13.6M paths/s.
 
-Threads (Apple A18 Pro, 4 performance + 6 efficiency cores, Apple Clang 21,
-wall-clock time; "none" is the serial path with no pool):
+How step 3 got there, single-asset pricer, measured at each stage:
 
-| Threads | GBM call, 10M paths | Risk report, 10 assets, 2M paths, 99% |
+| Change | GBM call, 1 thread | Why |
 |---|---|---|
-| none | 26.9M paths/s | 4.63M paths/s (432 ms) |
-| 1 | 28.5M paths/s (1.0x) | 4.77M paths/s (1.0x) |
-| 2 | 50.6M paths/s (1.9x) | 9.86M paths/s (2.1x) |
-| 4 | 81.7M paths/s (3.0x) | 18.0M paths/s (3.9x) |
-| 8 | 134M paths/s (5.0x) | 21.8M paths/s (4.7x) |
-| 10 | 126M paths/s (4.7x) | 24.2M paths/s (5.2x) |
+| step 2 | 27.9M paths/s | one path at a time: a ~140-cycle dependency chain per path |
+| batches of 16, stage by stage | 46.5M | independent paths overlap; 8-lane Welford removes the divide chain |
+| own `log`/`exp`/`sincos` | 87.7M | libm was ~65% of the time and blocked vectorisation |
+| SoA Philox, batches of 64 | 133M | Philox was 58% after that; it needs ~64 streams to hide its 10-round chain (16 is slower than scalar) |
+| explicit `muladd`, contraction off | 121-133M | correctness fix (see Design); the run-to-run spread covers the difference |
+
+Tried and dropped, with numbers: vector-extension Philox (1.56x on Philox alone at
+16 lanes, worse at 32 from register spills, and less portable than the SoA
+form); register-blocked `L z` (the best variant made that loop a third faster,
+about 7% of a 50-asset path; the 4x8 variant spilled registers and was slower);
+an arena allocator (`malloc` does not show in the threaded risk report's
+profile and `memset`/`memmove` are under 0.2% of samples: nothing to win).
+
+Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
+serial path with no pool):
+
+| Threads | GBM call, 10M paths, step 2 | step 3 | Risk report, 10 assets, 2M paths, 99%, step 2 | step 3 |
+|---|---|---|---|---|
+| none | 26.9M paths/s | 123M paths/s | 4.63M paths/s (432 ms) | 19.9M paths/s (101 ms) |
+| 1 | 28.5M | 123M (1.0x) | 4.77M | 19.7M (1.0x) |
+| 2 | 50.6M | 241M (2.0x) | 9.86M | 38.9M (2.0x) |
+| 4 | 81.7M | 443M (3.6x) | 18.0M | 70.5M (3.6x) |
+| 8 | 134M | 640M (5.2x) | 21.8M | 96.1M (4.9x) |
+| 10 | 126M | 699M (5.7x) | 24.2M | 107M (5.4x) |
 
 Scaling flattens past four threads because the remaining cores are efficiency
-cores. The risk report also keeps a serial part: allocating and touching the
-16 MB P&L buffer, and the `nth_element` selection (~14 ms at 2M samples).
+cores. In step 2 the risk report's serial part (zero-filling the 16 MB P&L
+buffer and a full `nth_element`) held it to 5.2x; step 3 leaves the buffer
+uninitialised for the workers to fill and filters the tail in parallel.
 
-Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: the Clang 17 column is
-`apple-a18-pro-step1-risk` (`apple-a18-pro-baseline` is the earlier run of the
-first three rows, within 5% of it); the Clang 21 column and the thread table are
-`apple-a18-pro-step2-threads`. These are the "before" numbers for the
-optimisation work: a baseline to beat, not a result.
+Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
+`baseline` is an earlier run of its first three rows, within 5%),
+`step2-threads` and `step3-simd`.
 
-## Known inefficiencies (deliberate, to be fixed with measurements)
+## Known inefficiencies
 
-- Each path constructs a fresh RNG. The single-asset pricer uses only one of the
-  two Box-Muller outputs; the multi-asset model uses both but discards the spare
-  when the asset count is odd.
-- `std::log/sin/cos/exp` per path; no vectorisation yet.
-- Multi-asset: `L z` is a scalar O(N²) loop per path, and `simulate_pnl`
-  allocates one price buffer per call (per chunk, with a pool).
-- VaR/CVaR keeps every P&L sample (8 bytes per path) and runs `nth_element`
-  over all of them on one thread.
+- VaR/CVaR keeps every P&L sample in memory (8 bytes per path): 16 MB for 2M
+  paths, 8 GB for 1e9. A two-pass or streaming quantile would remove that.
 - The pool wakes every worker for every `parallel_for`, however few tasks there
-  are.
+  are; idle workers show up as condition-variable waits in profiles.
+- The multi-asset model computes a sine it throws away when the asset count is
+  odd, and the last batch of a range computes up to 63 paths nobody asked for
+  (fixed trip counts vectorise better; it is under 0.4% of a 16384-path chunk).
+- `simulate_pnl` allocates one SoA price buffer per call (per chunk, with a
+  pool); it does not show in profiles.
 
 ## Roadmap
 
 1. Multi-asset correlated GBM (Cholesky), portfolio P&L, VaR and CVaR: done
 2. Thread pool with deterministic chunked reduction (TSan clean): done
-3. Arena allocator, SoA layout, SIMD pass, profile-guided speedups
+3. SoA layout, SIMD pass, profile-guided speedups: done (arena allocator
+   measured and dropped: allocation does not show in profiles)
 4. Variance reduction (antithetic, control variates) with measured gains
 5. Optional: CUDA backend, distributed shard runner with retry
