@@ -80,13 +80,13 @@ class CorrelatedGbm {
         double* zs = &out[(k + 1) * kBatch];
         for (std::size_t j = 0; j < kBatch; ++j) {
           const double r = box_muller_radius(u1[j]);
-          const double theta = box_muller_angle(u2[j]);
-          zc[j] = r * std::cos(theta);
-          zs[j] = r * std::sin(theta);
+          const math::SinCos a = box_muller_angle(u2[j]);
+          zc[j] = r * a.cos;
+          zs[j] = r * a.sin;
         }
       } else {
         for (std::size_t j = 0; j < kBatch; ++j)
-          zc[j] = box_muller_radius(u1[j]) * std::cos(box_muller_angle(u2[j]));
+          zc[j] = box_muller_radius(u1[j]) * box_muller_angle(u2[j]).cos;
       }
     }
     correlate_in_place(out);

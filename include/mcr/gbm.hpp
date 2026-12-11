@@ -51,7 +51,7 @@ struct McResult {
 }
 [[nodiscard]] inline double gbm_step(double spot, double drift_term, double vol_term,
                                      double z) noexcept {
-  return spot * std::exp(math::muladd(vol_term, z, drift_term));
+  return spot * math::exp(math::muladd(vol_term, z, drift_term));
 }
 
 // Paths are simulated in batches of kBatch, one stage at a time over the whole
@@ -68,7 +68,7 @@ inline void gbm_terminal_spots(double spot, double drift_term, double vol_term,
                                std::uint64_t seed, std::uint64_t first, double* out) noexcept {
   for (std::size_t j = 0; j < kBatch; ++j) {
     const Block128 b = philox_block(seed, first + j, 0);
-    out[j] = box_muller_radius(to_unit_open0(b.lo)) * std::cos(box_muller_angle(to_unit(b.hi)));
+    out[j] = box_muller_radius(to_unit_open0(b.lo)) * box_muller_angle(to_unit(b.hi)).cos;
   }
   for (std::size_t j = 0; j < kBatch; ++j) out[j] = gbm_step(spot, drift_term, vol_term, out[j]);
 }

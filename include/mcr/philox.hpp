@@ -9,7 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <numbers>
+
+#include "mcr/fastmath.hpp"
 
 namespace mcr {
 
@@ -90,13 +91,14 @@ struct Block128 {
 }
 
 // Box-Muller from u1 in (0, 1] and u2 in [0, 1): the pair is
-// (radius * cos(angle), radius * sin(angle)). Split so a caller that needs only
-// the first normal skips the sine.
+// (radius * cos(2 pi u2), radius * sin(2 pi u2)), with the vectorisable math of
+// mcr/fastmath.hpp. A caller that needs only the cosine lets the compiler drop
+// the sine.
 [[nodiscard]] inline double box_muller_radius(double u1) noexcept {
-  return std::sqrt(-2.0 * std::log(u1));
+  return std::sqrt(-2.0 * math::log(u1));
 }
-[[nodiscard]] constexpr double box_muller_angle(double u2) noexcept {
-  return 2.0 * std::numbers::pi * u2;
+[[nodiscard]] inline math::SinCos box_muller_angle(double u2) noexcept {
+  return math::sincos_2pi(u2);
 }
 
 // Sequential generator over one (seed, stream) pair. Each block of 128 random
@@ -128,10 +130,10 @@ class PhiloxRng {
     const double u1 = uniform_open0();
     const double u2 = uniform();
     const double r = box_muller_radius(u1);
-    const double theta = box_muller_angle(u2);
-    spare_ = r * std::sin(theta);
+    const math::SinCos a = box_muller_angle(u2);
+    spare_ = r * a.sin;
     has_spare_ = true;
-    return r * std::cos(theta);
+    return r * a.cos;
   }
 
  private:
