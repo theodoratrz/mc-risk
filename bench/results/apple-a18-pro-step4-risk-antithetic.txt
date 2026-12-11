@@ -1,0 +1,38 @@
+Unable to determine clock rate from sysctl: hw.cpufrequency: No such file or directory
+This does not affect benchmark measurements, only the metadata output.
+***WARNING*** Failed to set thread affinity. Estimated CPU frequency may be incorrect.
+2026-12-11T20:43:33+00:00
+Running ./build/mcr_bench
+Run on (10 X 24 MHz CPU s)
+CPU Caches:
+  L1 Data 64 KiB
+  L1 Instruction 128 KiB
+  L2 Unified 4096 KiB (x10)
+Load Average: 3.53, 3.45, 3.00
+----------------------------------------------------------------------------------------
+Benchmark                              Time             CPU   Iterations UserCounters...
+----------------------------------------------------------------------------------------
+BM_RiskAntithetic/0/1_mean          9.25 ms         9.25 ms            5 items_per_second=108.157M/s
+BM_RiskAntithetic/0/1_median        9.22 ms         9.22 ms            5 items_per_second=108.468M/s
+BM_RiskAntithetic/0/1_stddev       0.071 ms        0.071 ms            5 items_per_second=824.032k/s
+BM_RiskAntithetic/0/1_cv            0.77 %          0.77 %             5 items_per_second=0.76%
+BM_RiskAntithetic/1/1_mean          6.70 ms         6.70 ms            5 items_per_second=149.354M/s
+BM_RiskAntithetic/1/1_median        6.70 ms         6.70 ms            5 items_per_second=149.32M/s
+BM_RiskAntithetic/1/1_stddev       0.026 ms        0.026 ms            5 items_per_second=587.59k/s
+BM_RiskAntithetic/1/1_cv            0.39 %          0.39 %             5 items_per_second=0.39%
+BM_RiskAntithetic/0/10_mean         50.4 ms         50.4 ms            5 items_per_second=19.8324M/s
+BM_RiskAntithetic/0/10_median       50.4 ms         50.4 ms            5 items_per_second=19.8252M/s
+BM_RiskAntithetic/0/10_stddev      0.061 ms        0.059 ms            5 items_per_second=23.3275k/s
+BM_RiskAntithetic/0/10_cv           0.12 %          0.12 %             5 items_per_second=0.12%
+BM_RiskAntithetic/1/10_mean         34.9 ms         34.9 ms            5 items_per_second=28.6513M/s
+BM_RiskAntithetic/1/10_median       34.9 ms         34.9 ms            5 items_per_second=28.6677M/s
+BM_RiskAntithetic/1/10_stddev      0.070 ms        0.068 ms            5 items_per_second=55.951k/s
+BM_RiskAntithetic/1/10_cv           0.20 %          0.20 %             5 items_per_second=0.20%
+BM_RiskAntithetic/0/50_mean          317 ms          316 ms            5 items_per_second=3.15959M/s
+BM_RiskAntithetic/0/50_median        316 ms          316 ms            5 items_per_second=3.16081M/s
+BM_RiskAntithetic/0/50_stddev      0.407 ms        0.399 ms            5 items_per_second=3.97747k/s
+BM_RiskAntithetic/0/50_cv           0.13 %          0.13 %             5 items_per_second=0.13%
+BM_RiskAntithetic/1/50_mean          202 ms          202 ms            5 items_per_second=4.96157M/s
+BM_RiskAntithetic/1/50_median        202 ms          202 ms            5 items_per_second=4.96146M/s
+BM_RiskAntithetic/1/50_stddev      0.237 ms        0.232 ms            5 items_per_second=5.70174k/s
+BM_RiskAntithetic/1/50_cv           0.12 %          0.11 %             5 items_per_second=0.11%

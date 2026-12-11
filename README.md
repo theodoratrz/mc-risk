@@ -12,8 +12,9 @@ lognormal closed forms. Both run batched and vectorised on a thread pool, about
 4.4x the single-thread speed of the first version (1 and 50 assets alike), and
 give bit-identical results for any thread count. The pricer has antithetic
 sampling and a control variate, together 2.6x to 265x more efficient than plain
-sampling depending on the option. Variance reduction for VaR is next (see
-roadmap).
+sampling depending on the option. The risk report has antithetic sampling too:
+it makes the P&L mean 15x to 21x more precise for short horizons and values
+about 1.4x faster, but does not narrow VaR or CVaR.
 
 ## Design
 
@@ -85,6 +86,14 @@ roadmap).
     still bit-identical for any thread count; the standard error is that of the
     regression residual.
   With neither, results are bit for bit the plain estimator's.
+- **Antithetic risk** (`RiskOptions` in `mcr/risk.hpp`,
+  `simulate_pnl_antithetic` in `mcr/multi_gbm.hpp`): each path index gives two
+  P&L values, from the correlated normals `w = L z` and from `-w`. Rounding to
+  nearest is symmetric in sign, so `L(-z) = -(L z)` bit for bit and the partner
+  path reuses the random numbers, Box-Muller and correlation product; only the
+  exponentials and the portfolio are paid twice. VaR and CVaR are taken over all
+  `2n` values. The P&L mean's standard error is computed from the `n` pair means,
+  which are independent, while the values within a pair are not.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
   inverse normal CDF (Wichura AS241).
@@ -149,6 +158,12 @@ TSan, plus GCC with `-march=native` for the FMA path on x86
   standard error to within 15% and averages to Black-Scholes; a payoff equal to
   the control gives `S0` with zero error; bit-identical across thread counts;
   the default options leave the plain estimator untouched
+- Antithetic risk: the first value of each pair is the plain path's bit for bit
+  and the second is the path from `-L z`; one asset gives the exact down move;
+  VaR and CVaR within tolerance of the lognormal closed forms; over 300 runs the
+  mean's spread shrinks as expected, the tail's does not, and the reported mean
+  SE is honest; odd counts and short buffers are rejected; bit-identical across
+  thread counts
 - Golden values: price, P&L moments, VaR and CVaR bits recorded on ARM64 for
   both FMA settings, checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
@@ -210,6 +225,22 @@ of the terminal spot, which is exactly the control. Deep out of the money,
 little of the payoff is explained by either, and importance sampling would be
 the tool.
 
+Antithetic risk report, 1M P&L values per run, one thread, 99% VaR/CVaR:
+
+| Assets | Plain | Antithetic | Speed |
+|---|---|---|---|
+| 1 | 9.25 ms | 6.70 ms | 1.38x |
+| 10 | 50.4 ms | 34.9 ms | 1.44x |
+| 50 | 317 ms | 202 ms | 1.57x |
+
+Over 400 runs of 20k values, the spread of the P&L mean shrinks 15.6x (one
+asset, 10 days) and 21x (10 assets, 10 days): over a short horizon the P&L is
+nearly linear in `z`, and the pair cancels the linear part. Over one year at
+60% vol it shrinks only 1.6x. The spread of VaR and CVaR changes by -10% to +5%,
+within noise: the tail is one-sided, and the partner of a tail loss is almost
+never in the tail, so the pairing tells the quantile little. For VaR the gain is
+the speed alone; importance sampling is the tool there. The plain risk path is unchanged in speed (within 1%).
+
 Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
 serial path with no pool):
 
@@ -229,7 +260,8 @@ uninitialised for the workers to fill and filters the tail in parallel.
 
 Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 `baseline` is an earlier run of its first three rows, within 5%),
-`step2-threads`, `step3-simd` and `step4-variance-reduction`.
+`step2-threads`, `step3-simd`, `step4-variance-reduction` and
+`step4-risk-antithetic`.
 
 ## Known inefficiencies
 
@@ -250,5 +282,6 @@ Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 3. SoA layout, SIMD pass, profile-guided speedups: done (arena allocator
    measured and dropped: allocation does not show in profiles)
 4. Variance reduction (antithetic, control variates) with measured gains: done
-   for the pricer; VaR/CVaR next
+   for the pricer and the risk report (antithetic); importance sampling for
+   VaR/CVaR next
 5. Optional: CUDA backend, distributed shard runner with retry

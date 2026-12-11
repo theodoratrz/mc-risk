@@ -140,6 +140,25 @@ static void BM_PricerMethod(benchmark::State& st) {
 }
 BENCHMARK(BM_PricerMethod)->ArgsProduct({{0, 1, 2, 3}, {0, 1, 2, 3}})->Unit(benchmark::kMillisecond);
 
+// Full risk report (simulation, moments, VaR/CVaR at 99%), one thread, 1M P&L
+// values: plain (arg 0 = 0) or antithetic pairs (1), for arg 1 assets. With
+// equal value counts the VaR error is about the same either way, so the time
+// ratio is the antithetic efficiency gain for VaR.
+static void BM_RiskAntithetic(benchmark::State& st) {
+  const auto n_assets = static_cast<std::size_t>(st.range(1));
+  constexpr std::uint64_t kValues = 1'000'000;
+  const auto model = equicorrelated_model(n_assets);
+  const mcr::Portfolio pf{std::vector<double>(n_assets, 1.0)};
+  const double conf[] = {0.99};
+  const mcr::RiskOptions opt{st.range(0) == 1};
+  for (auto _ : st) {
+    auto r = mcr::simulate_risk(model, pf, kValues, 42, conf, nullptr, opt);
+    benchmark::DoNotOptimize(r);
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kValues));  // values/sec
+}
+BENCHMARK(BM_RiskAntithetic)->ArgsProduct({{0, 1}, {1, 10, 50}})->Unit(benchmark::kMillisecond);
+
 // ---- threading ----
 // Arg = pool size (0 = no pool). Wall-clock time: CPU time of the main thread
 // would hide the workers.
