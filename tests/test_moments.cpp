@@ -96,3 +96,67 @@ TEST(LaneMoments, AgreesWithSequentialWelfordToRounding) {
   EXPECT_NEAR(lanes.total().mean(), seq.mean(), 1e-13 * seq.mean());
   EXPECT_NEAR(lanes.total().variance(), seq.variance(), 1e-9 * seq.variance());
 }
+
+TEST(CoMoments, MatchesTwoPassFormulasAndMergesLikeSequential) {
+  std::vector<double> xs, ys;
+  mcr::PhiloxRng r(11, 0);
+  for (int i = 0; i < 10'000; ++i) {
+    const double x = 50.0 + 3.0 * r.normal();
+    xs.push_back(x);
+    ys.push_back(0.7 * x + r.normal());  // correlated with x
+  }
+  double mx = 0.0, my = 0.0;
+  for (std::size_t i = 0; i < xs.size(); ++i) {
+    mx += xs[i];
+    my += ys[i];
+  }
+  mx /= static_cast<double>(xs.size());
+  my /= static_cast<double>(ys.size());
+  double sxx = 0.0, syy = 0.0, sxy = 0.0;
+  for (std::size_t i = 0; i < xs.size(); ++i) {
+    sxx += (xs[i] - mx) * (xs[i] - mx);
+    syy += (ys[i] - my) * (ys[i] - my);
+    sxy += (xs[i] - mx) * (ys[i] - my);
+  }
+
+  mcr::CoMoments all, a, b;
+  for (std::size_t i = 0; i < xs.size(); ++i) {
+    all.add(xs[i], ys[i]);
+    (i < 3'333 ? a : b).add(xs[i], ys[i]);
+  }
+  mcr::CoMoments merged = a;
+  merged.merge(b);
+  for (const auto* m : {&all, &merged}) {
+    EXPECT_EQ(m->count(), xs.size());
+    EXPECT_NEAR(m->mean_x(), mx, 1e-12 * mx);
+    EXPECT_NEAR(m->mean_y(), my, 1e-12 * my);
+    EXPECT_NEAR(m->sxx(), sxx, 1e-10 * sxx);
+    EXPECT_NEAR(m->syy(), syy, 1e-10 * syy);
+    EXPECT_NEAR(m->sxy(), sxy, 1e-10 * sxy);
+  }
+  mcr::CoMoments empty;
+  empty.merge(all);
+  EXPECT_EQ(empty.sxy(), all.sxy());
+  all.merge(mcr::CoMoments{});
+  EXPECT_EQ(all.count(), xs.size());
+}
+
+TEST(LaneCoMoments, ValueKGoesToLaneKModLanes) {
+  std::vector<double> xs, ys;
+  for (int i = 0; i < 1003; ++i) {
+    xs.push_back(std::sin(0.37 * i));
+    ys.push_back(std::cos(0.11 * i) + 0.5 * xs.back());
+  }
+  constexpr std::size_t kL = mcr::LaneCoMoments::kLanes;
+  mcr::CoMoments lanes[kL];
+  for (std::size_t i = 0; i < xs.size(); ++i) lanes[i % kL].add(xs[i], ys[i]);
+  mcr::CoMoments expect;
+  for (const auto& l : lanes) expect.merge(l);
+  mcr::LaneCoMoments acc;
+  acc.add(xs.data(), ys.data(), 500);
+  acc.add(xs.data() + 500, ys.data() + 500, xs.size() - 500);
+  const auto got = acc.total();
+  EXPECT_EQ(got.mean_y(), expect.mean_y());
+  EXPECT_EQ(got.sxy(), expect.sxy());
+  EXPECT_EQ(got.sxx(), expect.sxx());
+}
