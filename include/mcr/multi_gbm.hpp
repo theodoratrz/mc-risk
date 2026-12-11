@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,20 @@ class CorrelatedGbm {
   // than skipping a few dozen paths once per 16384-path chunk would save.
   void terminal_prices_batch(std::uint64_t seed, std::uint64_t first,
                              std::span<double> out) const noexcept {
+    correlated_normals_batch(seed, first, out);
+    // In place, not through prices_from_normals: going through it (aliased
+    // input, sign flag) measured 14% slower on 10 assets.
+    for (std::size_t k = 0; k < assets_.size(); ++k) {
+      double* sk = &out[k * kBatch];
+      for (std::size_t j = 0; j < kBatch; ++j)
+        sk[j] = gbm_step(assets_[k].spot, drift_term_[k], vol_term_[k], sk[j]);
+    }
+  }
+
+  // The correlated normals w = L z of the kBatch paths [first, first + kBatch),
+  // in the same layout: out[k * kBatch + j] is w_k of path first + j.
+  void correlated_normals_batch(std::uint64_t seed, std::uint64_t first,
+                                std::span<double> out) const noexcept {
     const std::size_t na = assets_.size();
     // Normals: block b of each path's stream gives z_{2b} (cos) and z_{2b+1} (sin).
     std::uint64_t lo[kBatch];
@@ -86,10 +101,24 @@ class CorrelatedGbm {
       }
     }
     correlate_in_place(out);
-    for (std::size_t k = 0; k < na; ++k) {
+  }
+
+  // Terminal prices from correlated normals w (layout as above), or from -w with
+  // `negate`; `out` must not overlap `w`. -w is the antithetic path exactly: the
+  // correlation product is sign-symmetric bit for bit (round-to-nearest is, and
+  // fma(l, -z, -x) = -fma(l, z, x)), so -(L z) = L (-z).
+  void prices_from_normals(std::span<const double> w, bool negate,
+                           std::span<double> out) const noexcept {
+    for (std::size_t k = 0; k < assets_.size(); ++k) {
+      const double* wk = &w[k * kBatch];
       double* sk = &out[k * kBatch];
-      for (std::size_t j = 0; j < kBatch; ++j)
-        sk[j] = gbm_step(assets_[k].spot, drift_term_[k], vol_term_[k], sk[j]);
+      if (negate) {
+        for (std::size_t j = 0; j < kBatch; ++j)
+          sk[j] = gbm_step(assets_[k].spot, drift_term_[k], vol_term_[k], -wk[j]);
+      } else {
+        for (std::size_t j = 0; j < kBatch; ++j)
+          sk[j] = gbm_step(assets_[k].spot, drift_term_[k], vol_term_[k], wk[j]);
+      }
     }
   }
 
@@ -164,17 +193,43 @@ struct Portfolio {
   std::vector<double> quantity;  // units held per asset; negative = short
 };
 
+namespace detail {
+
+inline void check_pnl_args(const CorrelatedGbm& model, const Portfolio& pf, std::uint64_t first,
+                           std::uint64_t last, std::size_t out_size, std::uint64_t per_index,
+                           const char* who) {
+  if (pf.quantity.size() != model.size())
+    throw std::invalid_argument(std::string(who) + ": portfolio size does not match model");
+  if (last < first || out_size != per_index * (last - first))
+    throw std::invalid_argument(std::string(who) + ": output size does not match path range");
+}
+
+// out[j * Stride] = sum_k q_k (S_k[j] - S_k(0)) for j < m, prices in SoA layout.
+// Stride is a template parameter: as a runtime value it slowed the antithetic
+// path markedly (measured).
+template <std::size_t Stride>
+inline void batch_pnl(const CorrelatedGbm& model, const Portfolio& pf,
+                      std::span<const double> prices, std::size_t m, double* out) noexcept {
+  double pnl[kBatch];
+  for (std::size_t j = 0; j < m; ++j) pnl[j] = 0.0;
+  for (std::size_t k = 0; k < model.size(); ++k) {
+    const double q = pf.quantity[k];
+    const double s0 = model.assets()[k].spot;
+    const double* sk = &prices[k * kBatch];
+    for (std::size_t j = 0; j < m; ++j) pnl[j] = math::muladd(q, sk[j] - s0, pnl[j]);
+  }
+  for (std::size_t j = 0; j < m; ++j) out[j * Stride] = pnl[j];
+}
+
+}  // namespace detail
+
 // out[i - first] = P&L of path i = sum_k q_k (S_k(h) - S_k(0)), undiscounted
 // (horizons for risk are days to weeks). Every value depends only on (seed, i), so
 // with a pool the threads fill disjoint slices of `out` and produce the same bits.
 inline void simulate_pnl(const CorrelatedGbm& model, const Portfolio& pf, std::uint64_t seed,
                          std::uint64_t first, std::uint64_t last, std::span<double> out,
                          ThreadPool* pool = nullptr) {
-  const std::size_t n = model.size();
-  if (pf.quantity.size() != n)
-    throw std::invalid_argument("simulate_pnl: portfolio size does not match model");
-  if (last < first || out.size() != last - first)
-    throw std::invalid_argument("simulate_pnl: output size does not match path range");
+  detail::check_pnl_args(model, pf, first, last, out.size(), 1, "simulate_pnl");
   if (pool != nullptr) {
     for_each_chunk(pool, last - first, [&](std::uint64_t, PathRange r) {
       simulate_pnl(model, pf, seed, first + r.first, first + r.last,
@@ -183,20 +238,42 @@ inline void simulate_pnl(const CorrelatedGbm& model, const Portfolio& pf, std::u
     });
     return;
   }
-  const auto& assets = model.assets();
-  std::vector<double> prices(n * kBatch);
-  double pnl[kBatch];
+  std::vector<double> prices(model.size() * kBatch);
   for (std::uint64_t i = first; i < last;) {
     const auto m = static_cast<std::size_t>(std::min<std::uint64_t>(kBatch, last - i));
     model.terminal_prices_batch(seed, i, prices);
-    for (std::size_t j = 0; j < m; ++j) pnl[j] = 0.0;
-    for (std::size_t k = 0; k < n; ++k) {
-      const double q = pf.quantity[k];
-      const double s0 = assets[k].spot;
-      const double* sk = &prices[k * kBatch];
-      for (std::size_t j = 0; j < m; ++j) pnl[j] = math::muladd(q, sk[j] - s0, pnl[j]);
-    }
-    for (std::size_t j = 0; j < m; ++j) out[static_cast<std::size_t>(i - first) + j] = pnl[j];
+    detail::batch_pnl<1>(model, pf, prices, m, &out[static_cast<std::size_t>(i - first)]);
+    i += m;
+  }
+}
+
+// Antithetic P&L for pairs [first, last): pair i uses the normals z of Philox
+// stream i for out[2 (i - first)], the same P&L simulate_pnl gives path i, and
+// -z for out[2 (i - first) + 1]. The second path reuses the first one's random
+// numbers, Box-Muller and correlation product, so a pair costs little more
+// than one path on many assets. `out` has 2 (last - first) elements.
+inline void simulate_pnl_antithetic(const CorrelatedGbm& model, const Portfolio& pf,
+                                    std::uint64_t seed, std::uint64_t first, std::uint64_t last,
+                                    std::span<double> out, ThreadPool* pool = nullptr) {
+  detail::check_pnl_args(model, pf, first, last, out.size(), 2, "simulate_pnl_antithetic");
+  if (pool != nullptr) {
+    for_each_chunk(pool, last - first, [&](std::uint64_t, PathRange r) {
+      simulate_pnl_antithetic(model, pf, seed, first + r.first, first + r.last,
+                              out.subspan(static_cast<std::size_t>(2 * r.first),
+                                          static_cast<std::size_t>(2 * (r.last - r.first))));
+    });
+    return;
+  }
+  std::vector<double> w(model.size() * kBatch);
+  std::vector<double> prices(model.size() * kBatch);
+  for (std::uint64_t i = first; i < last;) {
+    const auto m = static_cast<std::size_t>(std::min<std::uint64_t>(kBatch, last - i));
+    double* dst = &out[static_cast<std::size_t>(2 * (i - first))];
+    model.correlated_normals_batch(seed, i, w);
+    model.prices_from_normals(w, false, prices);
+    detail::batch_pnl<2>(model, pf, prices, m, dst);
+    model.prices_from_normals(w, true, prices);
+    detail::batch_pnl<2>(model, pf, prices, m, dst + 1);
     i += m;
   }
 }

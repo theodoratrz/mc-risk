@@ -28,11 +28,15 @@ void expect_same_tail(const mcr::TailRisk& a, const mcr::TailRisk& b) {
   EXPECT_TRUE(same_bits(a.cvar, b.cvar)) << a.cvar << " vs " << b.cvar;
 }
 
+// n P&L values of a one-asset position: n paths, or n / 2 antithetic pairs.
 std::vector<double> one_asset_pnl(const mcr::Asset& a, double quantity, double horizon,
-                                  std::uint64_t n, std::uint64_t seed) {
+                                  std::uint64_t n, std::uint64_t seed, bool antithetic = false) {
   const mcr::CorrelatedGbm model({a}, mcr::Matrix::identity(1), horizon);
   std::vector<double> pnl(n);
-  mcr::simulate_pnl(model, mcr::Portfolio{{quantity}}, seed, 0, n, pnl);
+  if (antithetic)
+    mcr::simulate_pnl_antithetic(model, mcr::Portfolio{{quantity}}, seed, 0, n / 2, pnl);
+  else
+    mcr::simulate_pnl(model, mcr::Portfolio{{quantity}}, seed, 0, n, pnl);
   return pnl;
 }
 
@@ -275,10 +279,14 @@ struct Case {
 // MC VaR and CVaR within 4 standard errors of the exact lognormal values.
 //   SE(VaR)  = sqrt(alpha (1 - alpha) / n) / f_L(VaR), f_L the loss density
 //   SE(CVaR) = sqrt((Var[L | tail] + alpha (CVaR - VaR)^2) / (n (1 - alpha)))
-void check_against_closed_form(const Case& c, std::uint64_t n, std::uint64_t seed) {
+// These assume independent values. Antithetic pairs are not, but in the tail
+// they nearly are (z and -z are almost never both in it), so the same bounds
+// apply; the replication test below measures this.
+void check_against_closed_form(const Case& c, std::uint64_t n, std::uint64_t seed,
+                               bool antithetic = false) {
   const auto exact =
       mcr::analytic::single_asset_tail_risk(c.asset, c.quantity, c.horizon, c.confidence);
-  auto pnl = one_asset_pnl(c.asset, c.quantity, c.horizon, n, seed);
+  auto pnl = one_asset_pnl(c.asset, c.quantity, c.horizon, n, seed, antithetic);
   const auto mc = mcr::tail_risk(pnl, c.confidence);
 
   const double m = mcr::gbm_drift_term(c.asset.drift, c.asset.vol, c.horizon);
@@ -334,8 +342,119 @@ TEST(VarCvar, LongHorizonWhereTheNormalApproximationFails) {
   EXPECT_GT(std::abs(exact.var - normal_var) / exact.var, 0.25);
 }
 
+TEST(VarCvar, AntitheticPairsMatchClosedForm) {
+  for (double alpha : {0.95, 0.99, 0.999}) {
+    check_against_closed_form({{100.0, 0.08, 0.30}, 100.0, 10.0 / 252.0, alpha}, 2'000'000, 24, true);
+    check_against_closed_form({{100.0, 0.08, 0.30}, -100.0, 10.0 / 252.0, alpha}, 2'000'000, 25, true);
+  }
+  check_against_closed_form({{100.0, 0.05, 0.60}, -10.0, 1.0, 0.99}, 2'000'000, 26, true);
+}
+
 TEST(VarCvar, ZeroPositionHasNoRisk) {
   const auto r = mcr::analytic::single_asset_tail_risk({100.0, 0.05, 0.2}, 0.0, 1.0, 0.99);
   EXPECT_EQ(r.var, 0.0);
   EXPECT_EQ(r.cvar, 0.0);
+}
+
+// ---------------------------------------------------------------- antithetic
+
+TEST(Antithetic, FirstOfEachPairIsThePlainPathAndSecondNegatesItsNormals) {
+  // Several assets: the first value of pair i is simulate_pnl's path i, bit for bit.
+  mcr::Matrix rho(4, 4);
+  for (std::size_t i = 0; i < 4; ++i)
+    for (std::size_t j = 0; j < 4; ++j) rho(i, j) = i == j ? 1.0 : 0.35;
+  const mcr::CorrelatedGbm model({{100.0, 0.05, 0.2}, {50.0, 0.03, 0.35}, {80.0, 0.0, 0.25},
+                                  {120.0, 0.07, 0.15}},
+                                 rho, 5.0 / 252.0);
+  const mcr::Portfolio pf{{1.0, -2.0, 3.0, 0.5}};
+  constexpr std::uint64_t kFirst = 70, kPairs = 1000;
+  std::vector<double> plain(kPairs), pairs(2 * kPairs);
+  mcr::simulate_pnl(model, pf, 6, kFirst, kFirst + kPairs, plain);
+  mcr::simulate_pnl_antithetic(model, pf, 6, kFirst, kFirst + kPairs, pairs);
+  for (std::uint64_t i = 0; i < kPairs; ++i)
+    ASSERT_TRUE(same_bits(pairs[2 * i], plain[i])) << i;
+
+  // The partner is the path whose normals are -z, bit for bit: L (-z) computed
+  // directly equals -(L z) from the batch kernel.
+  std::vector<double> w(4 * mcr::kBatch);
+  model.correlated_normals_batch(6, kFirst, w);
+  const auto& l = model.cholesky_factor();
+  for (std::size_t j = 0; j < mcr::kBatch; ++j) {
+    mcr::PhiloxRng rng(6, kFirst + j);
+    double z[4];
+    for (double& v : z) v = -rng.normal();
+    for (std::size_t k = 0; k < 4; ++k) {
+      double x = 0.0;
+      for (std::size_t i = 0; i <= k; ++i) x = mcr::math::muladd(l(k, i), z[i], x);
+      ASSERT_TRUE(same_bits(x, -w[k * mcr::kBatch + j])) << "path " << j << " asset " << k;
+    }
+  }
+
+  // One asset (L = 1): the second value is exactly the GBM step at -z.
+  const mcr::Asset a{100.0, 0.05, 0.3};
+  const double h = 10.0 / 252.0, q = -7.0;
+  const auto one = one_asset_pnl(a, q, h, 2 * kPairs, 3, true);
+  const double drift = mcr::gbm_drift_term(a.drift, a.vol, h);
+  const double vol = mcr::gbm_vol_term(a.vol, h);
+  for (std::uint64_t i = 0; i < kPairs; ++i) {
+    mcr::PhiloxRng rng(3, i);
+    const double z = rng.normal();
+    const double down = mcr::math::muladd(q, mcr::gbm_step(a.spot, drift, vol, -z) - a.spot, 0.0);
+    ASSERT_TRUE(same_bits(one[2 * i + 1], down)) << i;
+  }
+}
+
+TEST(Antithetic, ShrinksTheMeanErrorButNotTheTailError) {
+  // 300 independent runs of 20000 values each, plain and antithetic. The P&L
+  // mean's spread must match the reported standard error and shrink a lot (the
+  // P&L is nearly linear over 10 days); VaR and CVaR spreads stay about the
+  // same.
+  const mcr::CorrelatedGbm model({{100.0, 0.08, 0.3}}, mcr::Matrix::identity(1), 10.0 / 252.0);
+  const mcr::Portfolio pf{{100.0}};
+  const double conf[] = {0.99};
+  const double exact_mean = mcr::analytic::pnl_mean(model.assets(), pf, model.horizon());
+  struct Spread {
+    double sum = 0.0, sum_sq = 0.0;
+    void add(double x) { sum += x; sum_sq += x * x; }
+    double mean(int n) const { return sum / n; }
+    double sd(int n) const { return std::sqrt((sum_sq - n * mean(n) * mean(n)) / (n - 1)); }
+  };
+  constexpr int kRuns = 300;
+  Spread mean[2], se[2], var[2], cvar[2];
+  for (int anti = 0; anti < 2; ++anti)
+    for (int k = 0; k < kRuns; ++k) {
+      const auto r = mcr::simulate_risk(model, pf, 20'000, 7000 + static_cast<std::uint64_t>(k),
+                                        conf, nullptr, {anti == 1});
+      mean[anti].add(r.pnl.mean());
+      se[anti].add(r.mean_std_error);
+      var[anti].add(r.tails[0].var);
+      cvar[anti].add(r.tails[0].cvar);
+    }
+  for (int anti = 0; anti < 2; ++anti) {
+    const double ratio = mean[anti].sd(kRuns) / se[anti].mean(kRuns);
+    EXPECT_GT(ratio, 0.85) << anti;
+    EXPECT_LT(ratio, 1.15) << anti;
+    EXPECT_NEAR(mean[anti].mean(kRuns), exact_mean, 4.0 * mean[anti].sd(kRuns) / std::sqrt(kRuns))
+        << anti;
+  }
+  EXPECT_LT(mean[1].sd(kRuns), 0.1 * mean[0].sd(kRuns));  // measured: 1/16
+  const double var_ratio = var[1].sd(kRuns) / var[0].sd(kRuns);
+  const double cvar_ratio = cvar[1].sd(kRuns) / cvar[0].sd(kRuns);
+  EXPECT_GT(var_ratio, 0.8);
+  EXPECT_LT(var_ratio, 1.25);
+  EXPECT_GT(cvar_ratio, 0.8);
+  EXPECT_LT(cvar_ratio, 1.25);
+}
+
+TEST(Antithetic, NeedsAnEvenPathCountAndMatchingBuffers) {
+  const mcr::CorrelatedGbm model({{100.0, 0.05, 0.2}}, mcr::Matrix::identity(1), 0.1);
+  const mcr::Portfolio pf{{1.0}};
+  const double conf[] = {0.99};
+  EXPECT_THROW((void)mcr::simulate_risk(model, pf, 1001, 1, conf, nullptr, {true}),
+               std::invalid_argument);
+  std::vector<double> wrong(11);
+  EXPECT_THROW(mcr::simulate_pnl_antithetic(model, pf, 1, 0, 5, wrong), std::invalid_argument);
+  EXPECT_THROW(mcr::simulate_pnl_antithetic(model, mcr::Portfolio{{1.0, 2.0}}, 1, 0, 5,
+                                            std::span<double>(wrong).subspan(0, 10)),
+               std::invalid_argument);
 }

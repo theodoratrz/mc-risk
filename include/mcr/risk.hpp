@@ -158,32 +158,79 @@ namespace detail {
 }
 
 struct RiskReport {
-  Moments pnl;                  // per-chunk in path order, chunks merged in order
+  Moments pnl;                  // P&L distribution: per-chunk in path order, chunks merged in order
+  double mean_std_error = 0.0;  // standard error of pnl.mean(); with antithetic pairs,
+                                // computed from the pair means (paired values are not independent)
   std::vector<TailRisk> tails;  // one per requested confidence, in request order
+};
+
+struct RiskOptions {
+  // Pairs each path's normals z with -z (simulate_pnl_antithetic): n_paths
+  // counts P&L values and must be even. The partner reuses the random numbers
+  // and correlation product, so it is cheaper per value. It sharply reduces the
+  // error of the P&L mean for near-linear portfolios, but not that of VaR or
+  // CVaR: when z lands in the loss tail, -z almost never does, so tail values
+  // are close to independent.
+  bool antithetic = false;
 };
 
 // Simulates n_paths of portfolio P&L and measures them. Holds all P&L samples
 // in memory (8 bytes per path) because the quantile needs them; the buffer is
 // left uninitialised so the workers touch its pages first, in parallel. With a
-// pool, simulation, moments and the tail filter all run in parallel.
+// pool, simulation, moments and the tail filter all run in parallel. Throws
+// std::invalid_argument for an odd n_paths with antithetic pairs.
 [[nodiscard]] inline RiskReport simulate_risk(const CorrelatedGbm& model, const Portfolio& pf,
                                               std::uint64_t n_paths, std::uint64_t seed,
                                               std::span<const double> confidences,
-                                              ThreadPool* pool = nullptr) {
+                                              ThreadPool* pool = nullptr, RiskOptions opt = {}) {
+  if (opt.antithetic && n_paths % 2 != 0)
+    throw std::invalid_argument("simulate_risk: antithetic pairs need an even path count");
   const auto buffer = std::make_unique_for_overwrite<double[]>(static_cast<std::size_t>(n_paths));
   const std::span<double> all(buffer.get(), static_cast<std::size_t>(n_paths));
   RiskReport report;
-  report.pnl = reduce_chunks<Moments>(
-      pool, n_paths,
-      [&](PathRange r) {
-        const auto slice = all.subspan(static_cast<std::size_t>(r.first),
-                                       static_cast<std::size_t>(r.last - r.first));
-        simulate_pnl(model, pf, seed, r.first, r.last, slice);
-        LaneMoments local;
-        local.add(slice.data(), slice.size());
-        return local.total();
-      },
-      [](Moments& total, const Moments& part) { total.merge(part); });
+  if (!opt.antithetic) {
+    report.pnl = reduce_chunks<Moments>(
+        pool, n_paths,
+        [&](PathRange r) {
+          const auto slice = all.subspan(static_cast<std::size_t>(r.first),
+                                         static_cast<std::size_t>(r.last - r.first));
+          simulate_pnl(model, pf, seed, r.first, r.last, slice);
+          LaneMoments local;
+          local.add(slice.data(), slice.size());
+          return local.total();
+        },
+        [](Moments& total, const Moments& part) { total.merge(part); });
+    report.mean_std_error = report.pnl.std_error();
+  } else {
+    struct Parts {
+      Moments values;
+      Moments pair_means;
+    };
+    const Parts parts = reduce_chunks<Parts>(
+        pool, n_paths / 2,
+        [&](PathRange r) {
+          const auto slice = all.subspan(static_cast<std::size_t>(2 * r.first),
+                                         static_cast<std::size_t>(2 * (r.last - r.first)));
+          simulate_pnl_antithetic(model, pf, seed, r.first, r.last, slice);
+          LaneMoments values;
+          values.add(slice.data(), slice.size());
+          LaneMoments means;
+          double m[kBatch];
+          for (std::size_t i = 0; i < slice.size() / 2;) {
+            const std::size_t k = std::min(kBatch, slice.size() / 2 - i);
+            for (std::size_t j = 0; j < k; ++j) m[j] = 0.5 * (slice[2 * (i + j)] + slice[2 * (i + j) + 1]);
+            means.add(m, k);
+            i += k;
+          }
+          return Parts{values.total(), means.total()};
+        },
+        [](Parts& total, const Parts& part) {
+          total.values.merge(part.values);
+          total.pair_means.merge(part.pair_means);
+        });
+    report.pnl = parts.values;
+    report.mean_std_error = parts.pair_means.std_error();
+  }
   report.tails = tail_risks(all, confidences, pool);
   return report;
 }

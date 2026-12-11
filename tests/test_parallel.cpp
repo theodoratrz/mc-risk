@@ -142,6 +142,26 @@ TEST(Determinism, SimulateRiskIsBitIdenticalForAnyThreadCount) {
   }
 }
 
+TEST(Determinism, AntitheticRiskIsBitIdenticalForAnyThreadCount) {
+  const auto model = three_assets();
+  const mcr::Portfolio pf{{10.0, -25.0, 3.0}};
+  const double conf[] = {0.95, 0.99};
+  for (std::uint64_t n : {std::uint64_t{2}, 2 * mcr::kPathsPerChunk + 2, 30 * mcr::kPathsPerChunk + 778}) {
+    const auto ref = mcr::simulate_risk(model, pf, n, 31, conf, nullptr, {true});
+    for (auto& pool : pools()) {
+      const auto r = mcr::simulate_risk(model, pf, n, 31, conf, pool.get(), {true});
+      const std::size_t threads = pool ? pool->size() : 0;
+      EXPECT_TRUE(same_bits(r.pnl.mean(), ref.pnl.mean())) << threads << " threads, n=" << n;
+      EXPECT_TRUE(same_bits(r.pnl.variance(), ref.pnl.variance())) << threads << " threads, n=" << n;
+      EXPECT_TRUE(same_bits(r.mean_std_error, ref.mean_std_error)) << threads << " threads, n=" << n;
+      for (std::size_t k = 0; k < ref.tails.size(); ++k) {
+        EXPECT_TRUE(same_bits(r.tails[k].var, ref.tails[k].var)) << threads << " threads, n=" << n;
+        EXPECT_TRUE(same_bits(r.tails[k].cvar, ref.tails[k].cvar)) << threads << " threads, n=" << n;
+      }
+    }
+  }
+}
+
 TEST(Determinism, ChunkedMeanIsWithinRoundingOfSequentialMean) {
   // Chunking changes the rounding, not the estimator.
   const mcr::bs::Params p{100.0, 100.0, 0.05, 0.2, 1.0};
