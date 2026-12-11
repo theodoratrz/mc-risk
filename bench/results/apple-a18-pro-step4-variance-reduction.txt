@@ -1,0 +1,158 @@
+Unable to determine clock rate from sysctl: hw.cpufrequency: No such file or directory
+This does not affect benchmark measurements, only the metadata output.
+***WARNING*** Failed to set thread affinity. Estimated CPU frequency may be incorrect.
+2026-12-11T20:18:58+00:00
+Running ./build/mcr_bench
+Run on (10 X 24 MHz CPU s)
+CPU Caches:
+  L1 Data 64 KiB
+  L1 Instruction 128 KiB
+  L2 Unified 4096 KiB (x10)
+Load Average: 2.32, 2.33, 1.85
+-----------------------------------------------------------------------------------------------------
+Benchmark                                           Time             CPU   Iterations UserCounters...
+-----------------------------------------------------------------------------------------------------
+BM_PhiloxBlock_mean                              6.71 ns         6.71 ns            5 bytes_per_second=2.22174Gi/s items_per_second=149.099M/s
+BM_PhiloxBlock_median                            6.70 ns         6.70 ns            5 bytes_per_second=2.22492Gi/s items_per_second=149.312M/s
+BM_PhiloxBlock_stddev                           0.027 ns        0.028 ns            5 bytes_per_second=9.39873Mi/s items_per_second=615.955k/s
+BM_PhiloxBlock_cv                                0.40 %          0.41 %             5 bytes_per_second=0.41% items_per_second=0.41%
+BM_Normal_mean                                   7.83 ns         7.82 ns            5 items_per_second=127.816M/s
+BM_Normal_median                                 7.83 ns         7.82 ns            5 items_per_second=127.897M/s
+BM_Normal_stddev                                0.056 ns        0.056 ns            5 items_per_second=911.714k/s
+BM_Normal_cv                                     0.71 %          0.71 %             5 items_per_second=0.71%
+BM_GbmCallPaths/1000000_mean                  8019326 ns      8019025 ns            5 items_per_second=124.706M/s
+BM_GbmCallPaths/1000000_median                8025160 ns      8025057 ns            5 items_per_second=124.61M/s
+BM_GbmCallPaths/1000000_stddev                  38802 ns        38906 ns            5 items_per_second=604.8k/s
+BM_GbmCallPaths/1000000_cv                       0.48 %          0.49 %             5 items_per_second=0.48%
+BM_SimulatePnl/1_mean                           0.744 ms        0.744 ms            5 items_per_second=134.462M/s
+BM_SimulatePnl/1_median                         0.744 ms        0.744 ms            5 items_per_second=134.484M/s
+BM_SimulatePnl/1_stddev                         0.004 ms        0.004 ms            5 items_per_second=689.881k/s
+BM_SimulatePnl/1_cv                              0.53 %          0.52 %             5 items_per_second=0.51%
+BM_SimulatePnl/10_mean                           5.43 ms         5.43 ms            5 items_per_second=18.4299M/s
+BM_SimulatePnl/10_median                         5.43 ms         5.42 ms            5 items_per_second=18.4338M/s
+BM_SimulatePnl/10_stddev                        0.013 ms        0.013 ms            5 items_per_second=44.3915k/s
+BM_SimulatePnl/10_cv                             0.24 %          0.24 %             5 items_per_second=0.24%
+BM_SimulatePnl/50_mean                           30.8 ms         30.8 ms            5 items_per_second=3.2481M/s
+BM_SimulatePnl/50_median                         30.8 ms         30.8 ms            5 items_per_second=3.24762M/s
+BM_SimulatePnl/50_stddev                        0.048 ms        0.047 ms            5 items_per_second=4.95931k/s
+BM_SimulatePnl/50_cv                             0.15 %          0.15 %             5 items_per_second=0.15%
+BM_TailRisk/10000000_mean                        63.0 ms         63.0 ms            5 items_per_second=158.767M/s
+BM_TailRisk/10000000_median                      63.0 ms         63.0 ms            5 items_per_second=158.768M/s
+BM_TailRisk/10000000_stddev                     0.218 ms        0.216 ms            5 items_per_second=545.617k/s
+BM_TailRisk/10000000_cv                          0.35 %          0.34 %             5 items_per_second=0.34%
+BM_TailRisksFiltered/10000000_mean               7.71 ms         7.71 ms            5 items_per_second=1.29779G/s
+BM_TailRisksFiltered/10000000_median             7.71 ms         7.71 ms            5 items_per_second=1.29706G/s
+BM_TailRisksFiltered/10000000_stddev            0.040 ms        0.040 ms            5 items_per_second=6.7006M/s
+BM_TailRisksFiltered/10000000_cv                 0.52 %          0.52 %             5 items_per_second=0.52%
+BM_PricerMethod/0/0_mean                         8.07 ms         8.07 ms            5 items_per_second=123.901M/s se=0.0146774
+BM_PricerMethod/0/0_median                       8.07 ms         8.07 ms            5 items_per_second=123.903M/s se=0.0146774
+BM_PricerMethod/0/0_stddev                      0.015 ms        0.015 ms            5 items_per_second=230.949k/s se=0
+BM_PricerMethod/0/0_cv                           0.19 %          0.19 %             5 items_per_second=0.19% se=0.00%
+BM_PricerMethod/1/0_mean                         4.88 ms         4.88 ms            5 items_per_second=204.939M/s se=0.0103669
+BM_PricerMethod/1/0_median                       4.88 ms         4.88 ms            5 items_per_second=204.758M/s se=0.0103669
+BM_PricerMethod/1/0_stddev                      0.020 ms        0.019 ms            5 items_per_second=810.893k/s se=0
+BM_PricerMethod/1/0_cv                           0.40 %          0.40 %             5 items_per_second=0.40% se=0.00%
+BM_PricerMethod/2/0_mean                         8.42 ms         8.42 ms            5 items_per_second=118.799M/s se=5.60335m
+BM_PricerMethod/2/0_median                       8.43 ms         8.43 ms            5 items_per_second=118.663M/s se=5.60335m
+BM_PricerMethod/2/0_stddev                      0.025 ms        0.025 ms            5 items_per_second=359.228k/s se=0
+BM_PricerMethod/2/0_cv                           0.30 %          0.30 %             5 items_per_second=0.30% se=0.00%
+BM_PricerMethod/3/0_mean                         5.07 ms         5.07 ms            5 items_per_second=197.422M/s se=2.75271m
+BM_PricerMethod/3/0_median                       5.07 ms         5.06 ms            5 items_per_second=197.489M/s se=2.75271m
+BM_PricerMethod/3/0_stddev                      0.013 ms        0.013 ms            5 items_per_second=510.589k/s se=0
+BM_PricerMethod/3/0_cv                           0.26 %          0.26 %             5 items_per_second=0.26% se=0.00%
+BM_PricerMethod/0/1_mean                         8.08 ms         8.08 ms            5 items_per_second=123.772M/s se=6.13288m
+BM_PricerMethod/0/1_median                       8.07 ms         8.07 ms            5 items_per_second=123.866M/s se=6.13288m
+BM_PricerMethod/0/1_stddev                      0.020 ms        0.016 ms            5 items_per_second=252.44k/s se=0
+BM_PricerMethod/0/1_cv                           0.25 %          0.20 %             5 items_per_second=0.20% se=0.00%
+BM_PricerMethod/1/1_mean                         4.88 ms         4.88 ms            5 items_per_second=204.724M/s se=5.92304m
+BM_PricerMethod/1/1_median                       4.88 ms         4.88 ms            5 items_per_second=204.839M/s se=5.92304m
+BM_PricerMethod/1/1_stddev                      0.010 ms        0.010 ms            5 items_per_second=433.395k/s se=0
+BM_PricerMethod/1/1_cv                           0.21 %          0.21 %             5 items_per_second=0.21% se=0.00%
+BM_PricerMethod/2/1_mean                         8.43 ms         8.43 ms            5 items_per_second=118.662M/s se=4.72711m
+BM_PricerMethod/2/1_median                       8.42 ms         8.42 ms            5 items_per_second=118.781M/s se=4.72711m
+BM_PricerMethod/2/1_stddev                      0.019 ms        0.018 ms            5 items_per_second=253.607k/s se=0
+BM_PricerMethod/2/1_cv                           0.22 %          0.21 %             5 items_per_second=0.21% se=0.00%
+BM_PricerMethod/3/1_mean                         5.09 ms         5.09 ms            5 items_per_second=196.647M/s se=1.68119m
+BM_PricerMethod/3/1_median                       5.09 ms         5.09 ms            5 items_per_second=196.534M/s se=1.68119m
+BM_PricerMethod/3/1_stddev                      0.026 ms        0.024 ms            5 items_per_second=907.46k/s se=0
+BM_PricerMethod/3/1_cv                           0.51 %          0.46 %             5 items_per_second=0.46% se=0.00%
+BM_PricerMethod/0/2_mean                         8.10 ms         8.10 ms            5 items_per_second=123.476M/s se=1.85469m
+BM_PricerMethod/0/2_median                       8.12 ms         8.12 ms            5 items_per_second=123.211M/s se=1.85469m
+BM_PricerMethod/0/2_stddev                      0.026 ms        0.025 ms            5 items_per_second=379.984k/s se=23.0086p
+BM_PricerMethod/0/2_cv                           0.32 %          0.31 %             5 items_per_second=0.31% se=0.00%
+BM_PricerMethod/1/2_mean                         5.12 ms         4.99 ms            5 items_per_second=200.428M/s se=1.86908m
+BM_PricerMethod/1/2_median                       4.96 ms         4.95 ms            5 items_per_second=201.983M/s se=1.86908m
+BM_PricerMethod/1/2_stddev                      0.339 ms        0.110 ms            5 items_per_second=4.39091M/s se=0
+BM_PricerMethod/1/2_cv                           6.62 %          2.21 %             5 items_per_second=2.19% se=0.00%
+BM_PricerMethod/2/2_mean                         8.40 ms         8.40 ms            5 items_per_second=119.016M/s se=1.76329m
+BM_PricerMethod/2/2_median                       8.40 ms         8.40 ms            5 items_per_second=119.011M/s se=1.76329m
+BM_PricerMethod/2/2_stddev                      0.030 ms        0.032 ms            5 items_per_second=447.911k/s se=23.0086p
+BM_PricerMethod/2/2_cv                           0.36 %          0.38 %             5 items_per_second=0.38% se=0.00%
+BM_PricerMethod/3/2_mean                         5.07 ms         5.06 ms            5 items_per_second=197.491M/s se=1.4429m
+BM_PricerMethod/3/2_median                       5.07 ms         5.07 ms            5 items_per_second=197.172M/s se=1.4429m
+BM_PricerMethod/3/2_stddev                      0.017 ms        0.022 ms            5 items_per_second=870.979k/s se=0
+BM_PricerMethod/3/2_cv                           0.34 %          0.44 %             5 items_per_second=0.44% se=0.00%
+BM_PricerMethod/0/3_mean                         8.24 ms         8.16 ms            5 items_per_second=122.568M/s se=0.0148229
+BM_PricerMethod/0/3_median                       8.10 ms         8.10 ms            5 items_per_second=123.509M/s se=0.0148229
+BM_PricerMethod/0/3_stddev                      0.277 ms        0.138 ms            5 items_per_second=2.04506M/s se=0
+BM_PricerMethod/0/3_cv                           3.36 %          1.69 %             5 items_per_second=1.67% se=0.00%
+BM_PricerMethod/1/3_mean                         4.92 ms         4.92 ms            5 items_per_second=203.327M/s se=4.10623m
+BM_PricerMethod/1/3_median                       4.92 ms         4.92 ms            5 items_per_second=203.098M/s se=4.10623m
+BM_PricerMethod/1/3_stddev                      0.014 ms        0.013 ms            5 items_per_second=518.129k/s se=0
+BM_PricerMethod/1/3_cv                           0.29 %          0.25 %             5 items_per_second=0.25% se=0.00%
+BM_PricerMethod/2/3_mean                         8.45 ms         8.45 ms            5 items_per_second=118.296M/s se=5.6995m
+BM_PricerMethod/2/3_median                       8.46 ms         8.46 ms            5 items_per_second=118.207M/s se=5.6995m
+BM_PricerMethod/2/3_stddev                      0.032 ms        0.030 ms            5 items_per_second=426.24k/s se=0
+BM_PricerMethod/2/3_cv                           0.37 %          0.36 %             5 items_per_second=0.36% se=0.00%
+BM_PricerMethod/3/3_mean                         5.09 ms         5.08 ms            5 items_per_second=196.658M/s se=1.15805m
+BM_PricerMethod/3/3_median                       5.09 ms         5.09 ms            5 items_per_second=196.63M/s se=1.15805m
+BM_PricerMethod/3/3_stddev                      0.001 ms        0.002 ms            5 items_per_second=88.9796k/s se=0
+BM_PricerMethod/3/3_cv                           0.02 %          0.05 %             5 items_per_second=0.05% se=0.00%
+BM_GbmCallThreads/0/real_time_mean               81.4 ms         81.3 ms            5 items_per_second=122.795M/s
+BM_GbmCallThreads/0/real_time_median             81.3 ms         81.2 ms            5 items_per_second=123.037M/s
+BM_GbmCallThreads/0/real_time_stddev            0.498 ms        0.362 ms            5 items_per_second=746.022k/s
+BM_GbmCallThreads/0/real_time_cv                 0.61 %          0.45 %             5 items_per_second=0.61%
+BM_GbmCallThreads/1/real_time_mean               82.8 ms         82.7 ms            5 items_per_second=120.798M/s
+BM_GbmCallThreads/1/real_time_median             82.4 ms         82.4 ms            5 items_per_second=121.388M/s
+BM_GbmCallThreads/1/real_time_stddev            0.835 ms        0.666 ms            5 items_per_second=1.2136M/s
+BM_GbmCallThreads/1/real_time_cv                 1.01 %          0.81 %             5 items_per_second=1.00%
+BM_GbmCallThreads/2/real_time_mean               41.4 ms         41.2 ms            5 items_per_second=241.561M/s
+BM_GbmCallThreads/2/real_time_median             41.1 ms         41.1 ms            5 items_per_second=243.19M/s
+BM_GbmCallThreads/2/real_time_stddev            0.578 ms        0.292 ms            5 items_per_second=3.31337M/s
+BM_GbmCallThreads/2/real_time_cv                 1.40 %          0.71 %             5 items_per_second=1.37%
+BM_GbmCallThreads/4/real_time_mean               21.1 ms         21.0 ms            5 items_per_second=474.354M/s
+BM_GbmCallThreads/4/real_time_median             21.1 ms         21.1 ms            5 items_per_second=473.238M/s
+BM_GbmCallThreads/4/real_time_stddev            0.104 ms        0.095 ms            5 items_per_second=2.33517M/s
+BM_GbmCallThreads/4/real_time_cv                 0.49 %          0.45 %             5 items_per_second=0.49%
+BM_GbmCallThreads/8/real_time_mean               15.4 ms         15.2 ms            5 items_per_second=650.936M/s
+BM_GbmCallThreads/8/real_time_median             15.3 ms         15.2 ms            5 items_per_second=653.917M/s
+BM_GbmCallThreads/8/real_time_stddev            0.204 ms        0.051 ms            5 items_per_second=8.51874M/s
+BM_GbmCallThreads/8/real_time_cv                 1.33 %          0.34 %             5 items_per_second=1.31%
+BM_GbmCallThreads/10/real_time_mean              13.7 ms         13.3 ms            5 items_per_second=729.257M/s
+BM_GbmCallThreads/10/real_time_median            13.7 ms         13.3 ms            5 items_per_second=728.577M/s
+BM_GbmCallThreads/10/real_time_stddev           0.170 ms        0.213 ms            5 items_per_second=9.04503M/s
+BM_GbmCallThreads/10/real_time_cv                1.24 %          1.60 %             5 items_per_second=1.24%
+BM_SimulateRiskThreads/0/real_time_mean           107 ms          107 ms            5 items_per_second=18.7297M/s
+BM_SimulateRiskThreads/0/real_time_median         107 ms          107 ms            5 items_per_second=18.7304M/s
+BM_SimulateRiskThreads/0/real_time_stddev       0.048 ms        0.048 ms            5 items_per_second=8.41648k/s
+BM_SimulateRiskThreads/0/real_time_cv            0.04 %          0.04 %             5 items_per_second=0.04%
+BM_SimulateRiskThreads/1/real_time_mean           109 ms          109 ms            5 items_per_second=18.2952M/s
+BM_SimulateRiskThreads/1/real_time_median         109 ms          109 ms            5 items_per_second=18.2862M/s
+BM_SimulateRiskThreads/1/real_time_stddev       0.146 ms        0.130 ms            5 items_per_second=24.3927k/s
+BM_SimulateRiskThreads/1/real_time_cv            0.13 %          0.12 %             5 items_per_second=0.13%
+BM_SimulateRiskThreads/2/real_time_mean          52.8 ms         52.5 ms            5 items_per_second=37.9074M/s
+BM_SimulateRiskThreads/2/real_time_median        52.7 ms         52.4 ms            5 items_per_second=37.9374M/s
+BM_SimulateRiskThreads/2/real_time_stddev       0.139 ms        0.172 ms            5 items_per_second=99.7137k/s
+BM_SimulateRiskThreads/2/real_time_cv            0.26 %          0.33 %             5 items_per_second=0.26%
+BM_SimulateRiskThreads/4/real_time_mean          28.5 ms         28.3 ms            5 items_per_second=70.1244M/s
+BM_SimulateRiskThreads/4/real_time_median        28.5 ms         28.3 ms            5 items_per_second=70.1227M/s
+BM_SimulateRiskThreads/4/real_time_stddev       0.297 ms        0.298 ms            5 items_per_second=726.93k/s
+BM_SimulateRiskThreads/4/real_time_cv            1.04 %          1.05 %             5 items_per_second=1.04%
+BM_SimulateRiskThreads/8/real_time_mean          21.0 ms         20.2 ms            5 items_per_second=95.1234M/s
+BM_SimulateRiskThreads/8/real_time_median        21.0 ms         20.2 ms            5 items_per_second=95.0777M/s
+BM_SimulateRiskThreads/8/real_time_stddev       0.166 ms        0.249 ms            5 items_per_second=744.696k/s
+BM_SimulateRiskThreads/8/real_time_cv            0.79 %          1.23 %             5 items_per_second=0.78%
+BM_SimulateRiskThreads/10/real_time_mean         18.8 ms         18.0 ms            5 items_per_second=106.314M/s
+BM_SimulateRiskThreads/10/real_time_median       18.8 ms         18.0 ms            5 items_per_second=106.556M/s
+BM_SimulateRiskThreads/10/real_time_stddev      0.119 ms        0.138 ms            5 items_per_second=665.404k/s
+BM_SimulateRiskThreads/10/real_time_cv           0.63 %          0.77 %             5 items_per_second=0.63%

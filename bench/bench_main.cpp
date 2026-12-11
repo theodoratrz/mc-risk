@@ -117,6 +117,29 @@ static void BM_TailRisksFiltered(benchmark::State& st) {
 }
 BENCHMARK(BM_TailRisksFiltered)->Arg(10'000'000)->Unit(benchmark::kMillisecond);
 
+// ---- variance reduction ----
+// Arg 0: method (0 plain, 1 antithetic, 2 control variate, 3 both).
+// Arg 1: case (0 ATM call, 1 OTM call K=130, 2 deep OTM call K=160, 3 ITM put K=120).
+// Reports the standard error as a counter, so the efficiency gain
+// (plain se^2 * time) / (method se^2 * time) can be read off a run.
+static void BM_PricerMethod(benchmark::State& st) {
+  const mcr::McOptions methods[] = {{false, false}, {true, false}, {false, true}, {true, true}};
+  const double strikes[] = {100.0, 130.0, 160.0, 120.0};
+  const auto method = methods[st.range(0)];
+  const double k = strikes[st.range(1)];
+  const mcr::bs::Params p{100.0, k, 0.05, 0.20, 1.0};
+  constexpr std::uint64_t kPaths = 1'000'000;
+  mcr::McResult r{};
+  for (auto _ : st) {
+    r = st.range(1) == 3 ? mcr::price_gbm(p, mcr::PutPayoff{k}, kPaths, 42, nullptr, method)
+                         : mcr::price_gbm(p, mcr::CallPayoff{k}, kPaths, 42, nullptr, method);
+    benchmark::DoNotOptimize(r);
+  }
+  st.counters["se"] = r.std_error;
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // payoffs/sec
+}
+BENCHMARK(BM_PricerMethod)->ArgsProduct({{0, 1, 2, 3}, {0, 1, 2, 3}})->Unit(benchmark::kMillisecond);
+
 // ---- threading ----
 // Arg = pool size (0 = no pool). Wall-clock time: CPU time of the main thread
 // would hide the workers.

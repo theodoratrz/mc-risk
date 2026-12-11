@@ -10,8 +10,10 @@ Status: early. A single-asset GBM pricer validated against Black-Scholes, and
 correlated multi-asset GBM with portfolio VaR and CVaR validated against exact
 lognormal closed forms. Both run batched and vectorised on a thread pool, about
 4.4x the single-thread speed of the first version (1 and 50 assets alike), and
-give bit-identical results for any thread count. Variance reduction
-is next (see roadmap).
+give bit-identical results for any thread count. The pricer has antithetic
+sampling and a control variate, together 2.6x to 265x more efficient than plain
+sampling depending on the option. Variance reduction for VaR is next (see
+roadmap).
 
 ## Design
 
@@ -72,6 +74,17 @@ is next (see roadmap).
   deepest requested quantile, keeps the values at or below it (in parallel,
   chunk by chunk) and selects over those, about 1.4% of the sample at 99%. Same
   bits as a full selection; if the pivot ever falls short it does the full one.
+- **Variance reduction in the pricer** (`McOptions` in `mcr/gbm.hpp`), either
+  or both:
+  - *Antithetic*: each Philox stream's normal `z` is used as `z` and `-z`, and
+    the pair's mean payoff is one sample. Cancels the part of the payoff that is
+    odd in `z`, and halves the random numbers and Box-Muller work per payoff.
+  - *Control variate*: the discounted terminal spot, whose expectation is
+    exactly `S0`. The coefficient `b = cov / var` comes from the same samples
+    through a mergeable covariance accumulator (`CoMoments`), so the estimate is
+    still bit-identical for any thread count; the standard error is that of the
+    regression residual.
+  With neither, results are bit for bit the plain estimator's.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
   inverse normal CDF (Wichura AS241).
@@ -131,6 +144,11 @@ TSan, plus GCC with `-march=native` for the FMA path on x86
   subnormals, infinities and NaN
 - `tail_risks` equals `tail_risk` bit for bit: small and large samples, heavy
   ties, a pivot forced too low, with and without a pool
+- Variance reduction: every method within 4 SE of Black-Scholes (ATM, OTM call,
+  ITM put); over 400 independent runs the spread of prices matches the reported
+  standard error to within 15% and averages to Black-Scholes; a payoff equal to
+  the control gives `S0` with zero error; bit-identical across thread counts;
+  the default options leave the plain estimator untouched
 - Golden values: price, P&L moments, VaR and CVaR bits recorded on ARM64 for
   both FMA settings, checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
@@ -173,6 +191,25 @@ about 7% of a 50-asset path; the 4x8 variant spilled registers and was slower);
 an arena allocator (`malloc` does not show in the threaded risk report's
 profile and `memset`/`memmove` are under 0.2% of samples: nothing to win).
 
+Variance reduction (step 4), 1M payoffs per run, one thread. Efficiency gain =
+(plain variance x plain time) / (method variance x method time): how much less
+compute the same accuracy needs. S0 = 100, r = 5%, vol = 20%, T = 1.
+
+| Option | Antithetic | Control variate | Both |
+|---|---|---|---|
+| ATM call | 3.3x (variance 2.0x, speed 1.65x) | 6.6x (6.9x, 0.96x) | 45x (28x, 1.59x) |
+| OTM call, K = 130 | 1.8x (1.07x, 1.65x) | 1.6x (1.7x, 0.96x) | 21x (13x, 1.59x) |
+| Deep OTM call, K = 160 | 1.6x (0.98x, 1.58x) | 1.1x (1.1x, 0.96x) | 2.6x (1.65x, 1.60x) |
+| ITM put, K = 120 | 22x (13x, 1.67x) | 6.6x (6.8x, 0.97x) | 265x (164x, 1.62x) |
+
+Antithetic pays mostly through speed when the payoff is far from linear in `z`
+(OTM calls), and through variance when it is nearly linear (the ITM put). The
+two together do far better than their product: the antithetic pair removes the
+odd part of the payoff, and what is left is mostly explained by the even part
+of the terminal spot, which is exactly the control. Deep out of the money,
+little of the payoff is explained by either, and importance sampling would be
+the tool.
+
 Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
 serial path with no pool):
 
@@ -192,7 +229,7 @@ uninitialised for the workers to fill and filters the tail in parallel.
 
 Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 `baseline` is an earlier run of its first three rows, within 5%),
-`step2-threads` and `step3-simd`.
+`step2-threads`, `step3-simd` and `step4-variance-reduction`.
 
 ## Known inefficiencies
 
@@ -212,5 +249,6 @@ Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 2. Thread pool with deterministic chunked reduction (TSan clean): done
 3. SoA layout, SIMD pass, profile-guided speedups: done (arena allocator
    measured and dropped: allocation does not show in profiles)
-4. Variance reduction (antithetic, control variates) with measured gains
+4. Variance reduction (antithetic, control variates) with measured gains: done
+   for the pricer; VaR/CVaR next
 5. Optional: CUDA backend, distributed shard runner with retry
