@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "mcr/parallel.hpp"
 #include "mcr/risk.hpp"
 #include "mcr/risk_analytic.hpp"
+#include "mcr/thread_pool.hpp"
 
 namespace {
 
@@ -121,6 +123,74 @@ TEST(TailRisk, IndependentOfInputOrder) {
     expect_same_tail(ref, mcr::tail_risk(shuffled, alpha));
     expect_same_tail(ref, mcr::tail_risk(reversed, alpha));
   }
+}
+
+// ---------------------------------------------------------------- tail_risks
+
+namespace {
+
+// tail_risks must equal tail_risk on a copy, bit for bit, for every confidence.
+void expect_tail_risks_match(const std::vector<double>& pnl, std::span<const double> conf,
+                             mcr::ThreadPool* pool) {
+  const auto before = pnl;
+  const auto got = mcr::tail_risks(pnl, conf, pool);
+  ASSERT_EQ(got.size(), conf.size());
+  for (std::size_t i = 0; i < conf.size(); ++i) {
+    auto copy = pnl;
+    expect_same_tail(got[i], mcr::tail_risk(copy, conf[i]));
+  }
+  EXPECT_EQ(pnl, before);  // input untouched
+}
+
+}  // namespace
+
+TEST(TailRisks, MatchTailRiskOnSmallAndLargeSamples) {
+  const double conf[] = {0.5, 0.9, 0.95, 0.99, 0.999, 0.9999};
+  mcr::ThreadPool pool(4);
+  // Below the filtering threshold (copy path) and above it (filtered path).
+  for (std::uint64_t n : {std::uint64_t{1}, std::uint64_t{1000}, 4 * mcr::kPathsPerChunk - 1,
+                          std::uint64_t{1'000'003}}) {
+    const auto pnl = one_asset_pnl({100.0, 0.05, 0.3}, 50.0, 10.0 / 252.0, n, 12);
+    const double* first = conf;
+    std::span<const double> cs(first, std::size(conf));
+    if (n == 1) cs = cs.subspan(0, 1);
+    expect_tail_risks_match(pnl, cs, nullptr);
+    expect_tail_risks_match(pnl, cs, &pool);
+  }
+}
+
+TEST(TailRisks, ExactWithHeavyTies) {
+  // Only 7 distinct values, so the pivot and the VaR sit on long runs of ties.
+  std::vector<double> pnl(500'000);
+  for (std::size_t i = 0; i < pnl.size(); ++i) pnl[i] = static_cast<double>((i * 7919) % 7) - 3.0;
+  const double conf[] = {0.9, 0.99, 0.999};
+  mcr::ThreadPool pool(3);
+  expect_tail_risks_match(pnl, conf, nullptr);
+  expect_tail_risks_match(pnl, conf, &pool);
+}
+
+TEST(TailRisks, FallsBackWhenThePivotIsTooLow) {
+  // The sampled positions (every 15th value here) hold the smallest values, so
+  // the pivot lands among them and leaves ~8k candidates for a 100k tail. The
+  // result must still be exact.
+  constexpr std::uint64_t kN = 1'000'000;
+  const std::uint64_t stride = kN / (1 << 16);
+  std::vector<double> pnl(kN);
+  for (std::uint64_t i = 0; i < kN; ++i)
+    pnl[i] = i % stride == 0 ? -1e6 - static_cast<double>(i) : static_cast<double>(i % 1000);
+  const double conf[] = {0.9, 0.99};
+  mcr::ThreadPool pool(4);
+  expect_tail_risks_match(pnl, conf, nullptr);
+  expect_tail_risks_match(pnl, conf, &pool);
+}
+
+TEST(TailRisks, NoConfidencesAndInvalidInput) {
+  const std::vector<double> pnl(10, 1.0);
+  EXPECT_TRUE(mcr::tail_risks(pnl, {}).empty());
+  const double bad[] = {1.0};
+  EXPECT_THROW((void)mcr::tail_risks(pnl, bad), std::invalid_argument);
+  const double ok[] = {0.9};
+  EXPECT_THROW((void)mcr::tail_risks(std::span<const double>{}, ok), std::invalid_argument);
 }
 
 TEST(SimulateRisk, MomentsAreChunkedInPathOrderAndConfidenceOrderDoesNotMatter) {

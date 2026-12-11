@@ -100,6 +100,23 @@ static void BM_TailRisk(benchmark::State& st) {
 }
 BENCHMARK(BM_TailRisk)->Arg(10'000'000)->Unit(benchmark::kMillisecond);
 
+// The same VaR + CVaR through tail_risks (pivot from a sample, select over the
+// ~1.4% of values below it), single-threaded. Leaves the input untouched, so no
+// copy is needed between iterations.
+static void BM_TailRisksFiltered(benchmark::State& st) {
+  const auto n = static_cast<std::uint64_t>(st.range(0));
+  const auto model = equicorrelated_model(1);
+  std::vector<double> pnl(n);
+  mcr::simulate_pnl(model, mcr::Portfolio{{1.0}}, 42, 0, n, pnl);
+  const double conf[] = {0.99};
+  for (auto _ : st) {
+    auto r = mcr::tail_risks(pnl, conf);
+    benchmark::DoNotOptimize(r);
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(n));  // samples/sec
+}
+BENCHMARK(BM_TailRisksFiltered)->Arg(10'000'000)->Unit(benchmark::kMillisecond);
+
 // ---- threading ----
 // Arg = pool size (0 = no pool). Wall-clock time: CPU time of the main thread
 // would hide the workers.
