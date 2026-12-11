@@ -58,13 +58,54 @@ static_assert(Philox4x32::generate({0x243f6a88u, 0x85a308d3u, 0x13198a2eu, 0x037
                                    {0xa4093822u, 0x299f31d0u}) ==
               Philox4x32::Counter{0xd16cfe09u, 0x94fdccebu, 0x5001e420u, 0x24126ea1u});
 
+// ---- building blocks shared by PhiloxRng and the batched kernels ----
+// Every engine goes through these, so a path's random numbers are the same
+// floating-point expressions whether they come from PhiloxRng or from a batch.
+
+// Block `block` of stream `stream`: Philox(counter = {block_lo, block_hi,
+// stream_lo, stream_hi}, key = seed), as two 64-bit words.
+struct Block128 {
+  std::uint64_t lo;
+  std::uint64_t hi;
+};
+
+[[nodiscard]] constexpr Block128 philox_block(std::uint64_t seed, std::uint64_t stream,
+                                              std::uint64_t block) noexcept {
+  const auto o = Philox4x32::generate(
+      {static_cast<std::uint32_t>(block), static_cast<std::uint32_t>(block >> 32),
+       static_cast<std::uint32_t>(stream), static_cast<std::uint32_t>(stream >> 32)},
+      {static_cast<std::uint32_t>(seed), static_cast<std::uint32_t>(seed >> 32)});
+  return {static_cast<std::uint64_t>(o[0]) | (static_cast<std::uint64_t>(o[1]) << 32),
+          static_cast<std::uint64_t>(o[2]) | (static_cast<std::uint64_t>(o[3]) << 32)};
+}
+
+// Uniform on (0, 1] from the top 53 bits; never 0, so log() is safe.
+[[nodiscard]] constexpr double to_unit_open0(std::uint64_t x) noexcept {
+  return static_cast<double>((x >> 11) + 1) * 0x1.0p-53;
+}
+
+// Uniform on [0, 1) from the top 53 bits.
+[[nodiscard]] constexpr double to_unit(std::uint64_t x) noexcept {
+  return static_cast<double>(x >> 11) * 0x1.0p-53;
+}
+
+// Box-Muller from u1 in (0, 1] and u2 in [0, 1): the pair is
+// (radius * cos(angle), radius * sin(angle)). Split so a caller that needs only
+// the first normal skips the sine.
+[[nodiscard]] inline double box_muller_radius(double u1) noexcept {
+  return std::sqrt(-2.0 * std::log(u1));
+}
+[[nodiscard]] constexpr double box_muller_angle(double u2) noexcept {
+  return 2.0 * std::numbers::pi * u2;
+}
+
 // Sequential generator over one (seed, stream) pair. Each block of 128 random
 // bits is Philox(counter = {block_lo, block_hi, stream_lo, stream_hi}, key = seed).
 // Use stream = path index to give every path an independent, addressable sequence.
 class PhiloxRng {
  public:
   constexpr PhiloxRng(std::uint64_t seed, std::uint64_t stream) noexcept
-      : key_{lo32(seed), hi32(seed)}, stream_{lo32(stream), hi32(stream)} {}
+      : seed_(seed), stream_(stream) {}
 
   [[nodiscard]] std::uint64_t next_u64() noexcept {
     if (pos_ == 2) refill();
@@ -75,9 +116,7 @@ class PhiloxRng {
   [[nodiscard]] double uniform_open0() noexcept { return to_unit_open0(next_u64()); }
 
   // Uniform on [0, 1).
-  [[nodiscard]] double uniform() noexcept {
-    return static_cast<double>(next_u64() >> 11) * 0x1.0p-53;
-  }
+  [[nodiscard]] double uniform() noexcept { return to_unit(next_u64()); }
 
   // Standard normal via Box-Muller. Produces two per pair of uniforms
   // (exactly one Philox block), caching the second.
@@ -88,34 +127,24 @@ class PhiloxRng {
     }
     const double u1 = uniform_open0();
     const double u2 = uniform();
-    const double r = std::sqrt(-2.0 * std::log(u1));
-    const double theta = 2.0 * std::numbers::pi * u2;
+    const double r = box_muller_radius(u1);
+    const double theta = box_muller_angle(u2);
     spare_ = r * std::sin(theta);
     has_spare_ = true;
     return r * std::cos(theta);
   }
 
  private:
-  static constexpr std::uint32_t lo32(std::uint64_t x) noexcept {
-    return static_cast<std::uint32_t>(x);
-  }
-  static constexpr std::uint32_t hi32(std::uint64_t x) noexcept {
-    return static_cast<std::uint32_t>(x >> 32);
-  }
-  static double to_unit_open0(std::uint64_t x) noexcept {
-    return static_cast<double>((x >> 11) + 1) * 0x1.0p-53;
-  }
-
   void refill() noexcept {
-    const auto o = Philox4x32::generate({lo32(block_), hi32(block_), stream_[0], stream_[1]}, key_);
-    buf_[0] = static_cast<std::uint64_t>(o[0]) | (static_cast<std::uint64_t>(o[1]) << 32);
-    buf_[1] = static_cast<std::uint64_t>(o[2]) | (static_cast<std::uint64_t>(o[3]) << 32);
+    const Block128 b = philox_block(seed_, stream_, block_);
+    buf_[0] = b.lo;
+    buf_[1] = b.hi;
     ++block_;
     pos_ = 0;
   }
 
-  Philox4x32::Key key_;
-  std::array<std::uint32_t, 2> stream_;
+  std::uint64_t seed_;
+  std::uint64_t stream_;
   std::uint64_t block_ = 0;
   std::array<std::uint64_t, 2> buf_{};
   std::size_t pos_ = 2;  // forces a refill on first use

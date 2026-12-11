@@ -54,18 +54,61 @@ struct McResult {
   return spot * std::exp(math::muladd(vol_term, z, drift_term));
 }
 
-// Accumulate discounted payoffs for paths [first, last) into `acc`.
-template <Payoff P>
-void accumulate_gbm(const bs::Params& m, const P& payoff, std::uint64_t seed,
-                    std::uint64_t first, std::uint64_t last, Moments& acc) {
+// Paths are simulated in batches of kBatch, one stage at a time over the whole
+// batch (structure of arrays): random blocks, then Box-Muller, then exp, then
+// payoffs. Each stage's iterations are independent, so the CPU overlaps paths
+// instead of waiting on one path's dependency chain. A path's value is the same
+// as PhiloxRng(seed, path).normal() fed through gbm_step.
+inline constexpr std::size_t kBatch = 64;
+
+// Terminal spots of the kBatch paths [first, first + kBatch) into out[0, kBatch).
+// Always the whole batch: fixed trip counts vectorise, and callers that need
+// fewer paths ignore the rest.
+inline void gbm_terminal_spots(double spot, double drift_term, double vol_term,
+                               std::uint64_t seed, std::uint64_t first, double* out) noexcept {
+  for (std::size_t j = 0; j < kBatch; ++j) {
+    const Block128 b = philox_block(seed, first + j, 0);
+    out[j] = box_muller_radius(to_unit_open0(b.lo)) * std::cos(box_muller_angle(to_unit(b.hi)));
+  }
+  for (std::size_t j = 0; j < kBatch; ++j) out[j] = gbm_step(spot, drift_term, vol_term, out[j]);
+}
+
+// Calls sink(values, n) with the discounted payoffs of paths [first, last), in
+// path order, at most kBatch at a time.
+template <Payoff P, class Sink>
+void for_each_gbm_payoff(const bs::Params& m, const P& payoff, std::uint64_t seed,
+                         std::uint64_t first, std::uint64_t last, Sink&& sink) {
   const double drift = gbm_drift_term(m.rate, m.vol, m.expiry);
   const double diffusion = gbm_vol_term(m.vol, m.expiry);
   const double disc = std::exp(-m.rate * m.expiry);
-  for (std::uint64_t i = first; i < last; ++i) {
-    PhiloxRng rng(seed, i);
-    const double st = gbm_step(m.spot, drift, diffusion, rng.normal());
-    acc.add(disc * payoff(st));
+  double v[kBatch];
+  for (std::uint64_t i = first; i < last;) {
+    const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(kBatch, last - i));
+    gbm_terminal_spots(m.spot, drift, diffusion, seed, i, v);
+    for (std::size_t j = 0; j < n; ++j) v[j] = disc * payoff(v[j]);
+    sink(static_cast<const double*>(v), n);
+    i += n;
   }
+}
+
+// Discounted payoff moments over paths [first, last), with LaneMoments.
+template <Payoff P>
+[[nodiscard]] Moments gbm_moments(const bs::Params& m, const P& payoff, std::uint64_t seed,
+                                  std::uint64_t first, std::uint64_t last) {
+  LaneMoments acc;
+  for_each_gbm_payoff(m, payoff, seed, first, last,
+                      [&](const double* v, std::size_t n) { acc.add(v, n); });
+  return acc.total();
+}
+
+// Sequential reference: adds the discounted payoffs of paths [first, last) to
+// `acc` one by one, in path order. Same path values as gbm_moments; slower.
+template <Payoff P>
+void accumulate_gbm(const bs::Params& m, const P& payoff, std::uint64_t seed,
+                    std::uint64_t first, std::uint64_t last, Moments& acc) {
+  for_each_gbm_payoff(m, payoff, seed, first, last, [&](const double* v, std::size_t n) {
+    for (std::size_t j = 0; j < n; ++j) acc.add(v[j]);
+  });
 }
 
 // pool == nullptr runs on the calling thread; the result bits are the same.
@@ -73,12 +116,7 @@ template <Payoff P>
 [[nodiscard]] McResult price_gbm(const bs::Params& m, const P& payoff, std::uint64_t n_paths,
                                  std::uint64_t seed, ThreadPool* pool = nullptr) {
   const Moments acc = reduce_chunks<Moments>(
-      pool, n_paths,
-      [&](PathRange r) {
-        Moments local;
-        accumulate_gbm(m, payoff, seed, r.first, r.last, local);
-        return local;
-      },
+      pool, n_paths, [&](PathRange r) { return gbm_moments(m, payoff, seed, r.first, r.last); },
       [](Moments& total, const Moments& part) { total.merge(part); });
   return {acc.mean(), acc.std_error(), acc.count()};
 }

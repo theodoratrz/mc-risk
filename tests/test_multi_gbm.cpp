@@ -153,6 +153,29 @@ TEST(SimulatePnl, ExactVarianceConvergesToDeltaNormalAsHorizonShrinks) {
   EXPECT_LT(prev_err, 1e-3);
 }
 
+TEST(CorrelatedGbm, BatchKernelMatchesOnePathAtATime) {
+  // Odd and even asset counts (odd ones discard a sine).
+  for (std::size_t n_assets : {1u, 2u, 3u, 4u, 5u, 8u, 9u, 13u}) {
+    std::vector<mcr::Asset> assets;
+    mcr::Matrix rho(n_assets, n_assets);
+    for (std::size_t i = 0; i < n_assets; ++i) {
+      assets.push_back({50.0 + 10.0 * static_cast<double>(i), 0.03, 0.15 + 0.05 * static_cast<double>(i)});
+      for (std::size_t j = 0; j < n_assets; ++j) rho(i, j) = i == j ? 1.0 : 0.4;
+    }
+    const mcr::CorrelatedGbm model(assets, rho, 0.25);
+    std::vector<double> batch(n_assets * mcr::kBatch), one(n_assets);
+    for (std::uint64_t first : {std::uint64_t{0}, std::uint64_t{5}, std::uint64_t{1} << 40}) {
+      model.terminal_prices_batch(3, first, batch);
+      for (std::size_t j = 0; j < mcr::kBatch; ++j) {
+        model.terminal_prices(3, first + j, one);
+        for (std::size_t k = 0; k < n_assets; ++k)
+          ASSERT_TRUE(same_bits(batch[k * mcr::kBatch + j], one[k]))
+              << n_assets << " assets, path " << first + j << ", asset " << k;
+      }
+    }
+  }
+}
+
 TEST(SimulatePnl, ChunkedRunsAreBitIdenticalToOneRun) {
   const mcr::CorrelatedGbm model(kAssets, kRho, kHorizon);
   const mcr::Portfolio pf{{1.0, 2.0, -3.0, 4.0}};

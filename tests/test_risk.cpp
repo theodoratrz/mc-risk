@@ -134,15 +134,15 @@ TEST(SimulateRisk, MomentsAreChunkedInPathOrderAndConfidenceOrderDoesNotMatter) 
   expect_same_tail(a.tails[0], b.tails[1]);
   expect_same_tail(a.tails[1], b.tails[0]);
 
-  // Reference: Welford over each chunk in path order, chunks merged in order.
+  // Reference: LaneMoments over each chunk in path order, chunks merged in order.
   std::vector<double> pnl(kPaths);
   mcr::simulate_pnl(model, pf, 4, 0, kPaths, pnl);
   mcr::Moments path_order;
   for (std::uint64_t c = 0; c < mcr::chunk_count(kPaths); ++c) {
     const auto r = mcr::chunk_range(c, kPaths);
-    mcr::Moments part;
-    for (std::uint64_t i = r.first; i < r.last; ++i) part.add(pnl[i]);
-    path_order.merge(part);
+    mcr::LaneMoments part;
+    part.add(pnl.data() + r.first, static_cast<std::size_t>(r.last - r.first));
+    path_order.merge(part.total());
   }
   for (const auto* r : {&a, &b}) {
     EXPECT_EQ(r->pnl.count(), kPaths);

@@ -83,3 +83,12 @@ TEST(Philox, AdjacentStreamsUncorrelated) {
   for (int i = 0; i < n; ++i) sab += a.normal() * b.normal();
   EXPECT_NEAR(sab / n, 0.0, 5.0 / std::sqrt(static_cast<double>(n)));
 }
+
+TEST(Philox, RngUsesPhiloxBlockSequence) {
+  mcr::PhiloxRng rng(17, 99);
+  for (std::uint64_t block = 0; block < 4; ++block) {
+    const auto b = mcr::philox_block(17, 99, block);
+    EXPECT_EQ(rng.next_u64(), b.lo);
+    EXPECT_EQ(rng.next_u64(), b.hi);
+  }
+}

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -52,4 +53,46 @@ TEST(Moments, MergeWithEmptyIsIdentity) {
   empty.merge(m);
   EXPECT_EQ(empty.count(), 2u);
   EXPECT_DOUBLE_EQ(empty.mean(), 2.0);
+}
+
+TEST(LaneMoments, ValueKGoesToLaneKModLanes) {
+  std::vector<double> xs;
+  for (int i = 0; i < 1003; ++i) xs.push_back(std::sin(0.37 * i) * 10.0 + i * 0.01);
+  constexpr std::size_t kL = mcr::LaneMoments::kLanes;
+  mcr::Moments lanes[kL];
+  for (std::size_t i = 0; i < xs.size(); ++i) lanes[i % kL].add(xs[i]);
+  mcr::Moments expect;
+  for (const auto& l : lanes) expect.merge(l);
+
+  mcr::LaneMoments acc;
+  acc.add(xs.data(), xs.size());
+  const auto got = acc.total();
+  EXPECT_EQ(got.count(), expect.count());
+  EXPECT_EQ(got.mean(), expect.mean());
+  EXPECT_EQ(got.variance(), expect.variance());
+}
+
+TEST(LaneMoments, IndependentOfHowValuesAreSplitIntoCalls) {
+  std::vector<double> xs;
+  for (int i = 0; i < 777; ++i) xs.push_back(std::cos(1.3 * i) + 0.001 * i);
+  mcr::LaneMoments whole;
+  whole.add(xs.data(), xs.size());
+  for (std::size_t step : {1u, 3u, 8u, 13u, 16u, 100u}) {
+    mcr::LaneMoments parts;
+    for (std::size_t i = 0; i < xs.size(); i += step)
+      parts.add(xs.data() + i, std::min(step, xs.size() - i));
+    EXPECT_EQ(parts.total().mean(), whole.total().mean()) << step;
+    EXPECT_EQ(parts.total().variance(), whole.total().variance()) << step;
+  }
+}
+
+TEST(LaneMoments, AgreesWithSequentialWelfordToRounding) {
+  std::vector<double> xs;
+  for (int i = 0; i < 100'000; ++i) xs.push_back(100.0 + std::sin(0.01 * i));
+  mcr::Moments seq;
+  for (double x : xs) seq.add(x);
+  mcr::LaneMoments lanes;
+  lanes.add(xs.data(), xs.size());
+  EXPECT_NEAR(lanes.total().mean(), seq.mean(), 1e-13 * seq.mean());
+  EXPECT_NEAR(lanes.total().variance(), seq.variance(), 1e-9 * seq.variance());
 }

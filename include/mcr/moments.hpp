@@ -3,7 +3,9 @@
 // merge() is what lets each thread accumulate its own chunk and combine them in a
 // fixed order afterwards, so results stay bit-identical for any thread count.
 
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace mcr {
@@ -47,6 +49,40 @@ class Moments {
   std::uint64_t n_ = 0;
   double mean_ = 0.0;
   double m2_ = 0.0;
+};
+
+// kLanes independent Welford accumulators: the k-th value added (counting from 0)
+// goes to lane k % kLanes, and total() merges the lanes in lane order. One
+// accumulator is a serial chain through a division per value; independent lanes
+// let the CPU overlap them. The result depends only on the sequence of values,
+// not on how they were split into add() calls.
+class LaneMoments {
+ public:
+  static constexpr std::size_t kLanes = 8;
+
+  void add(const double* x, std::size_t n) noexcept {
+    std::size_t j = 0;
+    // Bring the lane cursor back to 0 so the main loop has fixed lane indices.
+    for (; j < n && next_ != 0; ++j) lane_add(x[j]);
+    for (; j + kLanes <= n; j += kLanes)
+      for (std::size_t l = 0; l < kLanes; ++l) lanes_[l].add(x[j + l]);
+    for (; j < n; ++j) lane_add(x[j]);
+  }
+
+  [[nodiscard]] Moments total() const noexcept {
+    Moments t;
+    for (const Moments& l : lanes_) t.merge(l);
+    return t;
+  }
+
+ private:
+  void lane_add(double x) noexcept {
+    lanes_[next_].add(x);
+    next_ = (next_ + 1) % kLanes;
+  }
+
+  std::array<Moments, kLanes> lanes_{};
+  std::size_t next_ = 0;
 };
 
 }  // namespace mcr

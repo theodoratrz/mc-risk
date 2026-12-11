@@ -10,6 +10,7 @@
 // mu is the real-world drift: risk is measured under the physical measure, not the
 // pricing measure.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -56,7 +57,48 @@ class CorrelatedGbm {
   [[nodiscard]] const Matrix& cholesky_factor() const noexcept { return chol_; }
   [[nodiscard]] double horizon() const noexcept { return horizon_; }
 
-  // Terminal prices of path `path`. `out` must have size() elements.
+  // Terminal prices of the kBatch paths [first, first + kBatch) as a structure
+  // of arrays: out[k * kBatch + j] is asset k on path first + j. `out` must have
+  // size() * kBatch elements. Each path gets exactly the values terminal_prices
+  // gives it; this computes them a stage at a time across the batch. Callers
+  // that need fewer paths ignore the rest: fixed trip counts vectorise better
+  // than skipping a few dozen paths once per 16384-path chunk would save.
+  void terminal_prices_batch(std::uint64_t seed, std::uint64_t first,
+                             std::span<double> out) const noexcept {
+    const std::size_t na = assets_.size();
+    // Normals: block b of each path's stream gives z_{2b} (cos) and z_{2b+1} (sin).
+    double u1[kBatch];
+    double u2[kBatch];
+    for (std::size_t k = 0; k < na; k += 2) {
+      for (std::size_t j = 0; j < kBatch; ++j) {
+        const Block128 b = philox_block(seed, first + j, k / 2);
+        u1[j] = to_unit_open0(b.lo);
+        u2[j] = to_unit(b.hi);
+      }
+      double* zc = &out[k * kBatch];
+      if (k + 1 < na) {
+        double* zs = &out[(k + 1) * kBatch];
+        for (std::size_t j = 0; j < kBatch; ++j) {
+          const double r = box_muller_radius(u1[j]);
+          const double theta = box_muller_angle(u2[j]);
+          zc[j] = r * std::cos(theta);
+          zs[j] = r * std::sin(theta);
+        }
+      } else {
+        for (std::size_t j = 0; j < kBatch; ++j)
+          zc[j] = box_muller_radius(u1[j]) * std::cos(box_muller_angle(u2[j]));
+      }
+    }
+    correlate_in_place(out);
+    for (std::size_t k = 0; k < na; ++k) {
+      double* sk = &out[k * kBatch];
+      for (std::size_t j = 0; j < kBatch; ++j)
+        sk[j] = gbm_step(assets_[k].spot, drift_term_[k], vol_term_[k], sk[j]);
+    }
+  }
+
+  // Terminal prices of path `path`, one path at a time (the reference the batch
+  // kernel is tested against). `out` must have size() elements.
   void terminal_prices(std::uint64_t seed, std::uint64_t path,
                        std::span<double> out) const noexcept {
     const std::size_t n = assets_.size();
@@ -74,6 +116,24 @@ class CorrelatedGbm {
   }
 
  private:
+  // z <- L z for a batch in SoA layout, in place, last row first (row k reads
+  // rows 0..k only). Each (row k, path) sum runs over i = 0..k in order from
+  // 0.0, as in terminal_prices; the inner loop runs across the batch. Register
+  // blocking (several rows per pass over z) would save about 7% of a 50-asset
+  // path at best, measured; not worth the code.
+  void correlate_in_place(std::span<double> z) const noexcept {
+    double x[kBatch];
+    for (std::size_t k = assets_.size(); k-- > 0;) {
+      for (std::size_t j = 0; j < kBatch; ++j) x[j] = 0.0;
+      for (std::size_t i = 0; i <= k; ++i) {
+        const double l = chol_(k, i);
+        const double* zi = &z[i * kBatch];
+        for (std::size_t j = 0; j < kBatch; ++j) x[j] = math::muladd(l, zi[j], x[j]);
+      }
+      for (std::size_t j = 0; j < kBatch; ++j) z[k * kBatch + j] = x[j];
+    }
+  }
+
   static Matrix validated_cholesky(const std::vector<Asset>& assets, const Matrix& rho) {
     const std::size_t n = assets.size();
     if (n == 0) throw std::invalid_argument("CorrelatedGbm: no assets");
@@ -128,13 +188,20 @@ inline void simulate_pnl(const CorrelatedGbm& model, const Portfolio& pf, std::u
     return;
   }
   const auto& assets = model.assets();
-  std::vector<double> prices(n);
-  for (std::uint64_t i = first; i < last; ++i) {
-    model.terminal_prices(seed, i, prices);
-    double pnl = 0.0;
-    for (std::size_t k = 0; k < n; ++k)
-      pnl = math::muladd(pf.quantity[k], prices[k] - assets[k].spot, pnl);
-    out[i - first] = pnl;
+  std::vector<double> prices(n * kBatch);
+  double pnl[kBatch];
+  for (std::uint64_t i = first; i < last;) {
+    const auto m = static_cast<std::size_t>(std::min<std::uint64_t>(kBatch, last - i));
+    model.terminal_prices_batch(seed, i, prices);
+    for (std::size_t j = 0; j < m; ++j) pnl[j] = 0.0;
+    for (std::size_t k = 0; k < n; ++k) {
+      const double q = pf.quantity[k];
+      const double s0 = assets[k].spot;
+      const double* sk = &prices[k * kBatch];
+      for (std::size_t j = 0; j < m; ++j) pnl[j] = math::muladd(q, sk[j] - s0, pnl[j]);
+    }
+    for (std::size_t j = 0; j < m; ++j) out[static_cast<std::size_t>(i - first) + j] = pnl[j];
+    i += m;
   }
 }
 

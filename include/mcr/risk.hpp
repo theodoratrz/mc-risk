@@ -93,9 +93,9 @@ struct RiskReport {
         const auto slice = all.subspan(static_cast<std::size_t>(r.first),
                                        static_cast<std::size_t>(r.last - r.first));
         simulate_pnl(model, pf, seed, r.first, r.last, slice);
-        Moments local;
-        for (double v : slice) local.add(v);
-        return local;
+        LaneMoments local;
+        local.add(slice.data(), slice.size());
+        return local.total();
       },
       [](Moments& total, const Moments& part) { total.merge(part); });
   report.tails.reserve(confidences.size());
