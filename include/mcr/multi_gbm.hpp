@@ -278,4 +278,127 @@ inline void simulate_pnl_antithetic(const CorrelatedGbm& model, const Portfolio&
   }
 }
 
+// ------------------------------------------------------------ importance sampling
+//
+// A mean shift of the normals: each path draws z' = z + theta instead of z, so
+// z' ~ N(theta, I), and carries the likelihood ratio of N(0, I) to N(theta, I),
+//   W = exp(-theta . z' + |theta|^2 / 2) = exp(-theta . z - |theta|^2 / 2),
+// with z the unshifted normals. E[W f(z')] = E[f(z)] for any f, so weighted
+// averages over shifted paths estimate the unshifted distribution. Pointing
+// theta toward losses puts many more paths in the tail, each with a small weight.
+//
+// The kernel works on w = L z, not z, so both terms are mapped there once:
+//   w' = w + L theta,   theta . z = (L^-T theta) . w.
+struct MeanShift {
+  std::vector<double> shift;  // L theta, added to each path's correlated normals
+  std::vector<double> tilt;   // -L^-T theta: log W = tilt . w - half_norm_sq
+  double half_norm_sq = 0.0;  // |theta|^2 / 2
+
+  MeanShift() = default;
+
+  // Throws std::invalid_argument if theta's size does not match the model or
+  // it is not finite.
+  MeanShift(const CorrelatedGbm& model, std::span<const double> theta) {
+    const std::size_t n = model.size();
+    if (theta.size() != n)
+      throw std::invalid_argument("MeanShift: theta size does not match model");
+    const Matrix& l = model.cholesky_factor();
+    shift.assign(n, 0.0);
+    tilt.assign(n, 0.0);
+    for (std::size_t k = 0; k < n; ++k) {
+      if (!std::isfinite(theta[k])) throw std::invalid_argument("MeanShift: theta must be finite");
+      for (std::size_t i = 0; i <= k; ++i) shift[k] += l(k, i) * theta[i];
+      half_norm_sq += 0.5 * theta[k] * theta[k];
+    }
+    // L^T eta = theta by back substitution (L^T is upper triangular).
+    for (std::size_t k = n; k-- > 0;) {
+      double x = theta[k];
+      for (std::size_t i = k + 1; i < n; ++i) x -= l(i, k) * tilt[i];
+      tilt[k] = x / l(k, k);
+    }
+    for (double& t : tilt) t = -t;
+  }
+};
+
+// A shift of `sd` standard deviations toward losses, along the direction in
+// which the portfolio's P&L falls fastest at z = 0. With value sensitivities
+// a_k = dP&L/dw_k = q_k S_k(0) e^{drift_k} vol_k (drift and vol terms over the
+// horizon), the P&L gradient in z is v = L^T a and theta = -sd v / |v|. For a
+// one-asset portfolio, and to first order for any linear one, the event "loss
+// beyond the alpha-quantile" is {v . z / |v| <= -Phi^-1(alpha)}, so sd =
+// Phi^-1(alpha) centres the shifted paths on the VaR. A portfolio with no
+// sensitivity (v = 0) gets no shift.
+[[nodiscard]] inline MeanShift loss_shift(const CorrelatedGbm& model, const Portfolio& pf,
+                                          double sd) {
+  if (pf.quantity.size() != model.size())
+    throw std::invalid_argument("loss_shift: portfolio size does not match model");
+  if (!std::isfinite(sd)) throw std::invalid_argument("loss_shift: shift must be finite");
+  const std::size_t n = model.size();
+  const Matrix& l = model.cholesky_factor();
+  std::vector<double> a(n), v(n, 0.0);
+  for (std::size_t k = 0; k < n; ++k) {
+    const Asset& s = model.assets()[k];
+    a[k] = pf.quantity[k] * s.spot * math::exp(gbm_drift_term(s.drift, s.vol, model.horizon())) *
+           gbm_vol_term(s.vol, model.horizon());
+  }
+  double norm_sq = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t k = i; k < n; ++k) v[i] += l(k, i) * a[k];
+    norm_sq += v[i] * v[i];
+  }
+  if (norm_sq > 0.0) {
+    const double scale = -sd / std::sqrt(norm_sq);
+    for (double& x : v) x *= scale;
+  }
+  return MeanShift(model, v);
+}
+
+// P&L and likelihood-ratio weight of paths [first, last) under `ms`: pnl[i -
+// first] is the P&L of path i with normals z + theta, weight[i - first] its W.
+// Both are pure functions of (seed, i, ms), so with a pool the threads fill
+// disjoint slices and produce the same bits. A zero shift gives simulate_pnl's
+// values and weights of exactly 1.
+inline void simulate_pnl_shifted(const CorrelatedGbm& model, const Portfolio& pf,
+                                 const MeanShift& ms, std::uint64_t seed, std::uint64_t first,
+                                 std::uint64_t last, std::span<double> pnl,
+                                 std::span<double> weight, ThreadPool* pool = nullptr) {
+  detail::check_pnl_args(model, pf, first, last, pnl.size(), 1, "simulate_pnl_shifted");
+  if (weight.size() != pnl.size())
+    throw std::invalid_argument("simulate_pnl_shifted: weight size does not match P&L size");
+  if (ms.shift.size() != model.size() || ms.tilt.size() != model.size())
+    throw std::invalid_argument("simulate_pnl_shifted: shift size does not match model");
+  if (pool != nullptr) {
+    for_each_chunk(pool, last - first, [&](std::uint64_t, PathRange r) {
+      const auto off = static_cast<std::size_t>(r.first);
+      const auto len = static_cast<std::size_t>(r.last - r.first);
+      simulate_pnl_shifted(model, pf, ms, seed, first + r.first, first + r.last,
+                           pnl.subspan(off, len), weight.subspan(off, len));
+    });
+    return;
+  }
+  const std::size_t na = model.size();
+  std::vector<double> w(na * kBatch);
+  std::vector<double> prices(na * kBatch);
+  double log_w[kBatch];
+  for (std::uint64_t i = first; i < last;) {
+    const auto m = static_cast<std::size_t>(std::min<std::uint64_t>(kBatch, last - i));
+    const auto at = static_cast<std::size_t>(i - first);
+    model.correlated_normals_batch(seed, i, w);
+    for (std::size_t j = 0; j < kBatch; ++j) log_w[j] = -ms.half_norm_sq;
+    for (std::size_t k = 0; k < na; ++k) {
+      const double t = ms.tilt[k];
+      const double s = ms.shift[k];
+      double* wk = &w[k * kBatch];
+      for (std::size_t j = 0; j < kBatch; ++j) {
+        log_w[j] = math::muladd(t, wk[j], log_w[j]);
+        wk[j] += s;
+      }
+    }
+    model.prices_from_normals(w, false, prices);
+    detail::batch_pnl<1>(model, pf, prices, m, &pnl[at]);
+    for (std::size_t j = 0; j < m; ++j) weight[at + j] = math::exp(log_w[j]);
+    i += m;
+  }
+}
+
 }  // namespace mcr

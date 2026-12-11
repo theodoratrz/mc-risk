@@ -23,12 +23,15 @@ struct Golden {
   double price, std_error;              // price_gbm
   double pnl_mean, pnl_variance;        // simulate_risk moments
   double var99, cvar99;                 // simulate_risk tail at 99%
+  double is_var999, is_cvar999;         // importance-sampled tail at 99.9%
 };
 
 constexpr Golden kFused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238bcp+1,
-                           0x1.912d2d2f1d19fp+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7};
+                           0x1.912d2d2f1d19fp+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7,
+                           0x1.7db067748ea8p+7,   0x1.a68e6ec6c38cap+7};
 constexpr Golden kUnfused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238b9p+1,
-                             0x1.912d2d2f1d19ep+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7};
+                             0x1.912d2d2f1d19ep+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7,
+                             0x1.7db067748ea7fp+7,  0x1.a68e6ec6c38ccp+7};
 
 void expect_bits(double got, double want, const char* what) {
   EXPECT_EQ(std::memcmp(&got, &want, sizeof got), 0)
@@ -57,4 +60,14 @@ TEST(Golden, ResultBitsMatchTheRecordedOnes) {
   expect_bits(rep.pnl.variance(), want.pnl_variance, "pnl variance");
   expect_bits(rep.tails[0].var, want.var99, "VaR 99%");
   expect_bits(rep.tails[0].cvar, want.cvar99, "CVaR 99%");
+
+  // Shift, likelihood ratios and the weighted tail use only IEEE operations,
+  // muladd, math::exp and math::log, so these are platform-independent too.
+  mcr::RiskOptions is;
+  is.importance_sampling = true;
+  const double deep[] = {0.999};
+  const auto tail = mcr::simulate_risk(model, mcr::Portfolio{{10.0, -25.0, 3.0}}, 300'000, 2024,
+                                       deep, nullptr, is);
+  expect_bits(tail.tails[0].var, want.is_var999, "importance-sampled VaR 99.9%");
+  expect_bits(tail.tails[0].cvar, want.is_cvar999, "importance-sampled CVaR 99.9%");
 }

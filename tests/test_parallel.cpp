@@ -184,3 +184,24 @@ TEST(Determinism, PoolPropagatesInvalidInput) {
   const mcr::Portfolio pf{{1.0, 1.0, 1.0}};
   EXPECT_EQ(mcr::simulate_risk(model, pf, 100'000, 1, conf, &pool).pnl.count(), 100'000u);
 }
+
+TEST(Determinism, ImportanceSampledRiskIsBitIdenticalForAnyThreadCount) {
+  // Sizes cover the whole-sample path (n below 4 chunks) and the bracketed one.
+  const auto model = three_assets();
+  const mcr::Portfolio pf{{10.0, -25.0, 3.0}};
+  const double conf[] = {0.95, 0.99, 0.999};
+  mcr::RiskOptions opt;
+  opt.importance_sampling = true;
+  for (std::uint64_t n : {std::uint64_t{1}, 2 * mcr::kPathsPerChunk + 3, 30 * mcr::kPathsPerChunk + 777}) {
+    const auto ref = mcr::simulate_risk(model, pf, n, 41, conf, nullptr, opt);
+    for (auto& pool : pools()) {
+      const auto r = mcr::simulate_risk(model, pf, n, 41, conf, pool.get(), opt);
+      const std::size_t threads = pool ? pool->size() : 0;
+      for (std::size_t k = 0; k < ref.tails.size(); ++k) {
+        EXPECT_EQ(r.tails[k].tail_size, ref.tails[k].tail_size) << threads << " threads, n=" << n;
+        EXPECT_TRUE(same_bits(r.tails[k].var, ref.tails[k].var)) << threads << " threads, n=" << n;
+        EXPECT_TRUE(same_bits(r.tails[k].cvar, ref.tails[k].cvar)) << threads << " threads, n=" << n;
+      }
+    }
+  }
+}
