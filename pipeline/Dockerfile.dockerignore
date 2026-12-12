@@ -1,0 +1,10 @@
+# Context is the repository root: send only what the image needs.
+*
+!CMakeLists.txt
+!include/
+!src/
+!pipeline/requirements.txt
+!pipeline/db/
+!pipeline/mcrpipe/
+!pipeline/jobs/
+**/__pycache__

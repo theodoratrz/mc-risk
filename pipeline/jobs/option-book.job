@@ -1,0 +1,12 @@
+# examples/option-book.job (a short straddle), 5M paths.
+asset 100 0.08 0.3
+horizon 0.03968253968253968
+positions 0
+option call 0 100 0.25 -100
+option put 0 100 0.25 -130
+rate 0.03
+paths 5000000
+seed 42
+confidences 0.99 0.999
+importance_sampling 1
+shift_mixture 1

@@ -1,0 +1,67 @@
+# mc-risk pipeline
+
+Runs `mcr_risk` jobs as shards on a queue of workers, merges them, and keeps
+every run, shard attempt and report in Postgres. Locally it all runs in Docker
+against the Pub/Sub and Cloud Storage emulators; on GCP the same code runs on
+Pub/Sub, Cloud Run, Cloud Storage and Cloud SQL.
+
+```
+coordinator ──publish──▶ Pub/Sub "shards" ──▶ workers (mcr_risk shard)
+     │                                          │  shard files ──▶ bucket
+     │◀───────── status, events ── Postgres ◀───┘
+     └── all done ──▶ download ──▶ mcr_risk merge ──▶ report ──▶ Postgres
+```
+
+## Run it locally
+
+From `pipeline/`:
+
+```sh
+docker compose up -d --build --scale worker=4
+docker compose run --rm coordinator init
+docker compose run --rm coordinator submit jobs/ten-assets.job --shards 16 --verify
+```
+
+`--verify` also runs the job in one process and checks the merged report has
+the same bits. Postgres is on `localhost:5432` (user, password and database
+`mcr`). `docker compose down -v` removes everything.
+
+## Failures
+
+A shard file is a pure function of (job, shard, round), so running a shard
+twice gives the same bytes, and a retry can never change the answer. Pub/Sub
+delivers at least once; Postgres records each attempt and decides what a
+delivery is:
+
+| Situation | What happens | Events |
+|---|---|---|
+| Worker dies mid-shard | its lease runs out (10 s); another worker gets it | `started`, `lost`, `started`, `done` |
+| `mcr_risk` fails or times out | message nacked, redelivered at once | `started`, `failed`, `started`, `done` |
+| Fails `MAX_ATTEMPTS` (3) times | shard dead, run failed, message dropped | ... `failed`, `dead` |
+| Delivered after it is done | acknowledged, no work | `duplicate` |
+| Plan missed a pivot (merge exit 3) | every shard runs again with `--widen` (round 1) | new round |
+
+Try them with `--chaos`: `'{"3": "crash", "5": "error", "6": "always"}'`
+kills the worker on shard 3's first attempt, fails shard 5's first attempt,
+and fails shard 6 every time.
+
+Every event is also sent on the Postgres channel `shard_events`
+(`LISTEN shard_events`), for the dashboard's live view.
+
+## Layout
+
+- `db/schema.sql`: runs, shards, shard events, reports and tails.
+- `mcrpipe/worker.py`: the shard worker, in `pull` mode (local) or `push` mode
+  (an HTTP endpoint for a Cloud Run push subscription).
+- `mcrpipe/coordinator.py`: `init`, `submit`, `wait`; the nightly job will call it.
+- `mcrpipe/report.py`: parses mcr_risk's report (values from the exact hex).
+- `Dockerfile`: one image, `mcr_risk` built from this repository plus the
+  package, for workers and coordinator alike (shard files and the merge must
+  come from the same build).
+
+Tests: `PYTHONPATH=. python3 -m unittest discover tests`.
+
+## Not yet
+
+The nightly Dagster job (end-of-day data, calibration, VaR backtest),
+Terraform for GCP, the GraphQL server and the dashboard.
