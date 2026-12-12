@@ -1,0 +1,16 @@
+# mcr_risk on examples/ten-assets.job (100M paths; with 'importance_sampling 1' for the IS rows),
+# Apple M4, Apple Clang 21, Release -O3; wall time, best of 3; every run printed the single-process report
+plain single: 0.91s
+plain shards=1 jobs=1 threads=10: 0.97s same files=10340KB
+plain shards=4 jobs=1 threads=10: 0.99s same files=10344KB
+plain shards=10 jobs=2 threads=5: 0.96s same files=10356KB
+plain shards=10 jobs=5 threads=2: 0.95s same files=10356KB
+plain shards=10 jobs=10 threads=1: 0.95s same files=10356KB
+plain shards=40 jobs=10 threads=1: 0.99s same files=10424KB
+importance single: 1.35s
+importance shards=1 jobs=1 threads=10: 1.82s same files=77224KB
+importance shards=4 jobs=1 threads=10: 1.84s same files=77232KB
+importance shards=10 jobs=2 threads=5: 1.65s same files=77240KB
+importance shards=10 jobs=5 threads=2: 1.63s same files=77240KB
+importance shards=10 jobs=10 threads=1: 1.58s same files=77240KB
+importance shards=40 jobs=10 threads=1: 1.54s same files=77308KB

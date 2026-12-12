@@ -25,6 +25,9 @@ whether to use FMA.
   233x.
 - **Reproduces bit for bit**: every result is the same for any thread count,
   and golden tests pin the bits across CPUs and compilers.
+- **Splits across processes or machines**: a risk run cut into shards gives the
+  same bits as one process; `mcr_risk` runs the shards as worker processes,
+  retries those that crash, hang or return a damaged file, and merges them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/speedup-dark.svg">
@@ -64,6 +67,19 @@ for (const auto& t : report.tails)
 
 The same seed gives the same bits with any pool size or none.
 
+The same run from the command line, in one process or as shards (the job format
+is in `include/mcr/risk_io.hpp`; `examples/ten-assets.job` is one):
+
+```sh
+./build/mcr_risk single examples/ten-assets.job
+./build/mcr_risk run examples/ten-assets.job --shards 10 --jobs 5   # 5 workers at a time
+# or by hand, on any machines running the same build:
+./build/mcr_risk shard examples/ten-assets.job --shard 3/10 --out s3.bin   # for each of 0..9
+./build/mcr_risk merge examples/ten-assets.job s*.bin
+```
+
+All four print the same report, numbers in hex as well as decimal.
+
 ## Design
 
 ### Reproducibility
@@ -88,6 +104,19 @@ The same seed gives the same bits with any pool size or none.
   tests pin them for both settings.
 - **Mergeable accumulators** (`mcr/moments.hpp`): Welford with a parallel merge, so
   per-thread chunks can be combined in a fixed order.
+- **Sharded runs** (`plan_risk`, `run_risk_shard`, `merge_risk_shards` in
+  `mcr/risk.hpp`): everything `simulate_risk` reports is a fold over chunks in
+  chunk order, so a run can be cut into shards (contiguous chunk ranges) that
+  return per-chunk moments and their tail values, and the merge repeats the
+  fold. The plan every shard needs (tail sizes, the pivot or brackets, the
+  shift mixture) depends only on the run's inputs, so each process computes it
+  for itself. Shard files (`mcr/risk_io.hpp`) carry a checksum and a
+  fingerprint of the job, the plan and the FMA setting, so a damaged file, or
+  one from another job or a build that rounds differently, is refused rather
+  than merged. `mcr_risk run` starts the workers, retries a shard that exits
+  badly, times out or returns a bad file, and if a pivot or bracket missed,
+  widens the plan and runs the shards again, which is what one process does
+  too.
 
 ### Speed
 
@@ -139,9 +168,10 @@ The same seed gives the same bits with any pool size or none.
   which are all VaR and CVaR depend on, so the bits are the same as a run that
   keeps everything. Importance sampling does the same with its brackets: each
   chunk sums the weight below each bracket and keeps the values inside, merged
-  in chunk order exactly as the full pass does. If the pivot or a bracket
-  misses, the run starts again in full. The default (`automatic`) bounds runs
-  of 4M paths and more, where the extra 65536 sample paths cost under 2%.
+  in chunk order exactly as the full pass does. A bounded run is a sharded run
+  with one shard (see Reproducibility). If the pivot or a bracket misses, the
+  run starts again in full. The default (`automatic`) bounds runs of 4M paths
+  and more, where the extra 65536 sample paths cost under 2%.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
   inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
@@ -445,13 +475,32 @@ paths: the deepest tail plus a margin (1.25x the tail plus 64 sample values),
 so about 1.3% at 99%. Importance sampling keeps more, because the shift
 crowds paths around VaR, which is where its brackets are. A run's memory is
 therefore about 30x smaller (10x with importance sampling), not independent of
-the path count; past a few billion paths, shards (roadmap step 6) are the
-answer.
+the path count. Shards spread the simulation over processes or machines, but
+the merge still gathers every kept value.
+
+### Sharded runs
+
+`mcr_risk` on `examples/ten-assets.job`, 100M paths, VaR and CVaR at 99% and
+99.9%, wall time, best of 3. Every run printed the single-process report.
+
+| Run | One process | 1 shard | 4 shards, 1 worker x 10 threads | 10 shards, 2 x 5 | 10 shards, 10 x 1 | 40 shards, 10 x 1 | Shard files |
+|---|---|---|---|---|---|---|---|
+| plain | 0.91 s | 0.97 s | 0.99 s | 0.96 s | 0.95 s | 0.99 s | 10 MB |
+| importance sampling | 1.35 s | 1.82 s | 1.84 s | 1.65 s | 1.58 s | 1.54 s | 77 MB |
+
+Sharding costs 4-9% on a plain run: process start, every worker computing
+the plan for itself (65536 sample paths), and writing and reading the shard
+files. Importance sampling keeps 5% of the values, as (value, weight) pairs,
+so its shard files are 7.5x larger and the round trip through them costs
+14-36%; more workers hide part of that. Within one machine, threads are
+cheaper than shards. Shards are there for fault isolation and for spreading
+a run over machines.
 
 Raw output, in `bench/results/`: `apple-m4-*.{txt,json}` for the M4
 (`same-session-step1` to `step3` for the single-thread table, `step2-threads`,
 `step3-simd`, `step4-variance-reduction`, `step4-risk-antithetic`,
-`step4-risk-importance`, `step4-risk-shift-mixture` and `step5-tail-memory`),
+`step4-risk-importance`, `step4-risk-shift-mixture`, `step5-tail-memory` and
+`step6-shards`),
 and `apple-a18-pro-*` for the first step 1 run on the A18 Pro (`step1-risk`;
 `baseline` is an earlier run of its first three rows, within 5%).
 
@@ -464,6 +513,7 @@ cmake --build build
 ./build/mcr_cli                 # prices an ATM call/put, prints MC vs Black-Scholes
 ./build/mcr_bench
 ./build/mcr_tail_memory bounded plain 100000000   # peak memory of one risk run
+./build/mcr_risk run examples/ten-assets.job --shards 10   # sharded risk run
 # sanitizers
 cmake -S . -B build-asan -G Ninja -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
 cmake -S . -B build-tsan -G Ninja -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
@@ -549,6 +599,25 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   with and without a pool; it keeps 5-8% of the values for a 5% tail; it falls
   back to keeping everything below 65536 paths, for a tail over a quarter of
   the values and with no confidences; `automatic` bounds from 4M paths on
+- Sharded runs: merged shards equal one `simulate_risk` call bit for bit for
+  plain, antithetic, importance-sampled and mixture runs, for 1, 2, 7 and one
+  shard per chunk, given to the merge in shuffled order, with runs below the
+  sample size, without confidences and with wide tails; a pivot or bracket
+  forced to miss reports exactly the confidences it missed, and the widened
+  rerun gives the one-process (or whole-sample) answer; the plan is the same
+  with a pool; gaps, overlaps, duplicates and malformed shards are refused;
+  shard ranges tile the run with sizes within one chunk
+- Shard files and jobs: files round-trip bit for bit; every truncation and
+  flipped bits across the file are caught; a file for another job or plan is
+  refused; the fingerprint changes with the seed, one ulp of a position and a
+  widened plan; jobs write and read back exactly (including values with no
+  short decimal form); comments, hex floats and defaults; malformed jobs
+  rejected
+- `mcr_risk`: sharded runs print the single-process report for all four kinds
+  of run; a worker that crashes, hangs past the timeout, or writes a truncated
+  or corrupted file (twice) is retried and the report is unchanged; a shard
+  that keeps failing ends the run with an error; shards run by hand merge in
+  any order; a missing shard or one from another job is refused
 - Golden values: price, P&L moments, VaR and CVaR bits (plain,
   importance-sampled at 99.9%, and a shift mixture on a short basket) recorded
   on ARM64 for both FMA settings,
@@ -562,6 +631,11 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   (about 1.3% of the values at 99%, 5% with importance sampling): 233 MB for
   1e9 plain paths. Below 4M paths runs keep everything by default (8 bytes per
   path, 16 with importance sampling).
+- Sharded runs need the same build everywhere (the fingerprint refuses others)
+  and a little-endian machine. `mcr_risk run` starts workers on the local
+  machine only (POSIX); on several machines, run `mcr_risk shard` on each and
+  collect the files for `mcr_risk merge`. The merge holds every shard's kept
+  values, as the single process does.
 - The pool wakes every worker for every `parallel_for`, however few tasks there
   are; idle workers show up as condition-variable waits in profiles.
 - The multi-asset model computes a sine it throws away when the asset count is
@@ -586,9 +660,8 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
    single shift or a fitted mixture) with measured gains: done
 5. Memory-bounded VaR/CVaR: done (a pivot or brackets from simulated sample
    blocks, then one streaming pass that keeps only the tail; same bits)
-6. Shard runner: chunk ranges as independent shards (processes or machines)
-   returning moments and tail candidates, merged in chunk order, with retry;
-   the same bits as one process
+6. Shard runner: done (plan, shards over chunk ranges, merge in chunk order;
+   worker processes with retry; the same bits as one process)
 7. Options in the portfolio (European, revalued at the horizon): nonlinear
    books such as short straddles, where the shift mixture matters most
 8. Optional: CUDA backend (needs an NVIDIA machine to build and test)
