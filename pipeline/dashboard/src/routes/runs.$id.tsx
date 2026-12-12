@@ -41,7 +41,10 @@ function RunDetail() {
   const run = useRun(id);
   const now = useNow(!!run && !run.finishedAt);
 
-  if (!run) {
+  if (run === undefined) {
+    return <main className="mx-auto max-w-[1440px] px-6 py-16 text-center font-mono text-sm text-muted-foreground">loading {id}…</main>;
+  }
+  if (run === null) {
     return (
       <main className="mx-auto max-w-[1440px] px-6 py-16 text-center">
         <p className="font-mono text-sm text-muted-foreground">run {id} not found</p>

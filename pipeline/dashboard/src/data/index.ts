@@ -1,54 +1,28 @@
-// The only entry point for app data. Swap the mock store for a urql client later;
-// components import hooks and types from here and nothing else.
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
-import { store, submit } from "./mock/store";
-import type { Run, RunStatus, RunUpdate, ShardEvent, SubmitRunInput } from "./types";
+// The only entry point for app data; components import hooks and types from here and
+// nothing else. With VITE_API_URL set it reads the pipeline's GraphQL API, otherwise it
+// plays a simulated pipeline in the browser (for a demo without the services).
+import { createApiBackend } from "./api";
+import type { Backend } from "./backend";
+import { mockBackend } from "./mock";
+import type { SubmitRunInput } from "./types";
 
 export * from "./types";
 
-function useAllRuns(): Run[] {
-  return useSyncExternalStore(store.subscribe, store.getRuns, store.getRuns);
-}
+const apiUrl: string | undefined = import.meta.env.VITE_API_URL;
+const backend: Backend = apiUrl ? createApiBackend(apiUrl) : mockBackend;
 
-export function useRuns(opts: { status?: RunStatus; limit?: number } = {}): Run[] {
-  const runs = useAllRuns();
-  const { status, limit } = opts;
-  return useMemo(() => {
-    const list = runs
-      .filter((r) => !status || r.status === status)
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    return limit ? list.slice(0, limit) : list;
-  }, [runs, status, limit]);
-}
+export const dataSource = backend.kind;
+export const DataProvider = backend.Provider;
+export const useRuns = backend.useRuns;
+export const useRun = backend.useRun;
+export const useShardEvents = backend.useShardEvents;
+export const useRunUpdates = backend.useRunUpdates;
+export const useConnectionError = backend.useConnectionError;
+/** null when runs are submitted from the CLI instead (see submitCommand). */
+export const submitRun = backend.submitRun;
 
-export function useRun(id: string): Run | null {
-  return useAllRuns().find((r) => r.id === id) ?? null;
-}
-
-function useLatest<T>(v: T) {
-  const ref = useRef(v);
-  ref.current = v;
-  return ref;
-}
-
-/** Calls onEvent with every new shard event, of one run if runId is given. */
-export function useShardEvents(runId: string | undefined, onEvent: (e: ShardEvent) => void) {
-  const cb = useLatest(onEvent);
-  useEffect(
-    () =>
-      store.onEvent((e) => {
-        if (!runId || e.runId === runId) cb.current(e);
-      }),
-    [runId, cb],
-  );
-}
-
-/** Calls onUpdate whenever a run is submitted or changes status or round. */
-export function useRunUpdates(onUpdate: (u: RunUpdate) => void) {
-  const cb = useLatest(onUpdate);
-  useEffect(() => store.onUpdate((u) => cb.current(u)), [cb]);
-}
-
-export async function submitRun(input: SubmitRunInput): Promise<Run> {
-  return submit(input);
+/** The coordinator command that submits this run, from pipeline/. */
+export function submitCommand({ job, shards, chaos }: SubmitRunInput): string {
+  const flags = Object.keys(chaos).length ? ` --chaos '${JSON.stringify(chaos)}'` : "";
+  return `docker compose run --rm coordinator submit jobs/${job}.job --shards ${shards}${flags}`;
 }

@@ -70,6 +70,13 @@ Counts are `Float` (exact to 2^53, past `Int`'s 2^31); the seed is a string.
 Develop with `npm install && npm run dev` in `api/` (against the compose
 Postgres); `npm test` runs its tests against the same database.
 
+## Dashboard
+
+`dashboard/` (React, TypeScript, urql) shows the runs and, live, each run's shards,
+workers, events and exact report. With the stack up, run `npm install && npm run dev:api`
+in `dashboard/` and open <http://localhost:5173>, then submit runs as above. See
+`dashboard/README.md`.
+
 ## Layout
 
 - `db/schema.sql`: runs, shards, shard events, reports and tails.
@@ -78,6 +85,7 @@ Postgres); `npm test` runs its tests against the same database.
 - `mcrpipe/coordinator.py`: `init`, `submit`, `wait`; the nightly job will call it.
 - `mcrpipe/report.py`: parses mcr_risk's report (values from the exact hex).
 - `api/`: the GraphQL server.
+- `dashboard/`: the web dashboard over it.
 - `Dockerfile`: one image, `mcr_risk` built from this repository plus the
   package, for workers and coordinator alike (shard files and the merge must
   come from the same build).
@@ -87,4 +95,4 @@ Tests: `PYTHONPATH=. python3 -m unittest discover tests`.
 ## Not yet
 
 The nightly Dagster job (end-of-day data, calibration, VaR backtest),
-Terraform for GCP, and the dashboard.
+Terraform for GCP, and the dashboard's backtest page on real data.

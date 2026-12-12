@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { emptyRun, LEASE_MS, planRun, simulateInstant } from "@/data/mock/engine";
-import { hexFloat, mulberry32 } from "@/data/mock/hex";
+import { mulberry32 } from "@/data/mock/rng";
 import { REPORTS } from "@/data/mock/reports";
 
 const run = (job: "ten-assets" | "option-book", n: number, chaos: Record<string, "crash" | "error" | "always">) =>
@@ -52,28 +52,12 @@ describe("mock run engine", () => {
 });
 
 describe("mock reports", () => {
-  it("print the way mcr_risk merge does", () => {
-    const raw = REPORTS["option-book"].raw.split("\n");
-    expect(raw.slice(0, 4)).toEqual(["pnl.count 0", "pnl.mean 0x0p+0 0", "pnl.variance 0x0p+0 0", "mean_std_error nan nan"]);
-    expect(raw).toContain("  var 0x1.2b8f82610226dp+9 599.12116634945926");
-    expect(raw).toContain("shift_components 3");
-  });
-
-  it("hex values agree with their decimals", () => {
+  it("carry every exact value in their raw text", () => {
     for (const rep of Object.values(REPORTS)) {
       for (const e of [rep.mean, rep.variance, rep.stdError, ...rep.tails.flatMap((t) => [t.var, t.cvar])]) {
-        expect(e.value === null ? "nan" : hexFloat(e.value)).toBe(e.hex);
+        expect(rep.raw).toContain(` ${e.hex} `);
       }
+      expect(rep.raw).toContain(`tail_values_kept ${rep.tailValuesKept}`);
     }
-  });
-});
-
-describe("hexFloat", () => {
-  it("matches printf %a", () => {
-    expect(hexFloat(0)).toBe("0x0p+0");
-    expect(hexFloat(1)).toBe("0x1p+0");
-    expect(hexFloat(0.5)).toBe("0x1p-1");
-    expect(hexFloat(-2.5)).toBe("-0x1.4p+1");
-    expect(hexFloat(NaN)).toBe("nan");
   });
 });

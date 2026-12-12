@@ -1,5 +1,5 @@
 // Backtest mock. Will move to the GraphQL client with the rest of src/data.
-import { mulberry32 } from "./mock/hex";
+import { mulberry32 } from "./mock/rng";
 
 export type BacktestDay = { date: string; var99: number; pnl: number; breach: boolean };
 export type BacktestSummary = { days: BacktestDay[]; breaches: number; expected: number; kupiecP: number; zone: "green" | "yellow" | "red" };

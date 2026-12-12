@@ -1,6 +1,6 @@
-import { Plus, X, Zap } from "lucide-react";
+import { Check, Copy, Plus, X, Zap } from "lucide-react";
 import { useState } from "react";
-import { submitRun, type ChaosMode, type JobName } from "@/data";
+import { submitCommand, submitRun, type ChaosMode, type JobName } from "@/data";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
@@ -23,12 +23,22 @@ export function NewRunDialog() {
   const addRow = () => {
     for (let i = 0; i < shards; i++) if (!used.has(i)) return setChaos([...chaos, { shard: i, mode: "crash" }]);
   };
+  const chaosMap: Record<string, ChaosMode> = {};
+  for (const c of chaos) if (c.shard < shards) chaosMap[String(c.shard)] = c.mode;
+  const input = { job, shards, chaos: chaosMap };
+  const command = submitCommand(input);
+  const [copied, setCopied] = useState(false);
+
   const submit = async () => {
-    const map: Record<string, ChaosMode> = {};
-    for (const c of chaos) if (c.shard < shards) map[String(c.shard)] = c.mode;
-    await submitRun({ job, shards, chaos: map });
+    if (!submitRun) return;
+    await submitRun(input);
     setOpen(false);
     setChaos([]);
+  };
+  const copy = () => {
+    void navigator.clipboard?.writeText(command);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1200);
   };
 
   return (
@@ -39,7 +49,11 @@ export function NewRunDialog() {
       <DialogContent className="sm:max-w-[480px]">
         <DialogHeader>
           <DialogTitle className="font-mono text-base">New run</DialogTitle>
-          <DialogDescription>Shards are queued and picked up by 4 local workers.</DialogDescription>
+          <DialogDescription>
+            {submitRun
+              ? "Shards are queued and picked up by 4 simulated workers."
+              : "Run this from pipeline/; the run appears here as soon as it is queued."}
+          </DialogDescription>
         </DialogHeader>
         <div className="grid gap-5 py-1">
           <div className="grid gap-2">
@@ -91,9 +105,18 @@ export function NewRunDialog() {
             ))}
           </div>
         </div>
+        {!submitRun && (
+          <pre data-testid="submit-command" className="overflow-x-auto whitespace-pre-wrap break-all rounded-sm border border-border bg-muted/40 p-3 font-mono text-[11.5px]">{command}</pre>
+        )}
         <DialogFooter>
-          <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
-          <Button onClick={submit}>Submit run</Button>
+          <Button variant="ghost" onClick={() => setOpen(false)}>{submitRun ? "Cancel" : "Close"}</Button>
+          {submitRun ? (
+            <Button onClick={submit}>Submit run</Button>
+          ) : (
+            <Button onClick={copy} className="gap-1.5">
+              {copied ? <Check className="size-4" /> : <Copy className="size-4" />}Copy command
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

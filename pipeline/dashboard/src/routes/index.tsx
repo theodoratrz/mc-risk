@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Zap } from "lucide-react";
 import { useState } from "react";
-import { useRunUpdates, useRuns, type Run, type RunStatus } from "@/data";
+import { useRunUpdates, useRuns, type RunStatus, type RunSummary } from "@/data";
 import { NewRunDialog } from "@/components/mc/NewRunDialog";
 import { ShardBar, StatusBadge } from "@/components/mc/status";
 import { runElapsed, useNow } from "@/hooks/use-now";
@@ -19,7 +19,12 @@ export const Route = createFileRoute("/")({
   component: RunsPage,
 });
 
-function tailVar(run: Run, c: number) {
+/** A uuid's first 8 hex digits, like a short git hash; the full id is in the tooltip. */
+function shortId(id: string) {
+  return /^[0-9a-f]{8}-/.test(id) ? id.slice(0, 8) : id;
+}
+
+function tailVar(run: RunSummary, c: number) {
   return run.report?.tails.find((x) => x.confidence === c)?.var.value ?? null;
 }
 
@@ -76,7 +81,7 @@ function RunsPage() {
                   <td className="px-3 py-2">
                     <Link to="/runs/$id" params={{ id: r.id }} className="group flex items-center gap-2">
                       <span className="font-medium group-hover:text-primary">{r.name}</span>
-                      <span className="font-mono text-[11px] text-muted-foreground">{r.id}</span>
+                      <span title={r.id} className="font-mono text-[11px] text-muted-foreground">{shortId(r.id)}</span>
                       {chaos > 0 && (
                         <span title={`chaos: ${Object.entries(r.chaos).map(([k, v]) => `${k}=${v}`).join(", ")}`} className="inline-flex items-center gap-0.5 rounded-sm bg-state-retried/15 px-1 font-mono text-[10px] text-state-retried">
                           <Zap className="size-2.5" />{chaos}

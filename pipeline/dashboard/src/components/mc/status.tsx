@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils";
-import type { Run, RunStatus } from "@/data";
+import type { RunStatus, RunSummary } from "@/data";
 
 const STYLES: Record<RunStatus, string> = {
   QUEUED: "text-muted-foreground border-border bg-muted/50",
@@ -20,7 +20,7 @@ export function StatusBadge({ status, className }: { status: RunStatus; classNam
 }
 
 /** Done, running and failed shards as one thin segmented bar; the rest is queued. */
-export function ShardBar({ run, className }: { run: Run; className?: string }) {
+export function ShardBar({ run, className }: { run: RunSummary; className?: string }) {
   const { done, running, failed } = run.progress;
   const total = run.shardCount || 1;
   const seg = (n: number, c: string) => n > 0 && <div className={cn("h-full transition-all duration-300", c)} style={{ width: `${(n / total) * 100}%` }} />;

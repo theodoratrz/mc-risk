@@ -60,6 +60,8 @@ export type Run = {
   events: ShardEvent[];
   report: Report | null;
 };
+/** A run as the runs list needs it: everything but its shards and events. */
+export type RunSummary = Omit<Run, "shards" | "events">;
 export type JobName = "ten-assets" | "option-book";
 export type ChaosMode = "crash" | "error" | "always";
 export type SubmitRunInput = { job: JobName; shards: number; chaos: Record<string, ChaosMode> };
