@@ -236,13 +236,13 @@ struct OptionTerms {
         disc_strike(o.strike * math::exp(-rate * tau)), intrinsic(!(sd > 0.0)), value0(0.0) {}
 };
 
-[[nodiscard]] inline double option_value(const OptionTerms& o, double s) noexcept {
+[[nodiscard]] MCR_HD inline double option_value(const OptionTerms& o, double s) noexcept {
   const double d1 = (math::log(s) - o.log_strike + o.drift) * o.inv_sd;
   const double d2 = d1 - o.sd;
   return o.sign * (s * math::norm_cdf(o.sign * d1) - o.disc_strike * math::norm_cdf(o.sign * d2));
 }
 
-[[nodiscard]] inline double intrinsic_value(const OptionTerms& o, double s) noexcept {
+[[nodiscard]] MCR_HD inline double intrinsic_value(const OptionTerms& o, double s) noexcept {
   return std::max(o.sign * (s - o.disc_strike), 0.0);
 }
 
@@ -595,6 +595,9 @@ class ShiftMixture {
     for (std::size_t k = 0; k + 1 < cumulative_.size(); ++k) c += u >= cumulative_[k];
     return c;
   }
+  // Cumulative probabilities, the last exactly 1; pick(u) counts the others
+  // at or below u.
+  [[nodiscard]] const std::vector<double>& cumulative() const noexcept { return cumulative_; }
   // shift_table()[c * assets + k] = component c's shift of w_k; eta_table()
   // likewise holds L^-T theta_c (so theta_c . z' = eta_c . w').
   [[nodiscard]] const std::vector<double>& shift_table() const noexcept { return shift_table_; }

@@ -133,10 +133,10 @@ void philox_blocks(std::uint64_t seed, std::uint64_t first, std::uint64_t block,
 // (radius * cos(2 pi u2), radius * sin(2 pi u2)), with the vectorisable math of
 // mcr/fastmath.hpp. A caller that needs only the cosine lets the compiler drop
 // the sine.
-[[nodiscard]] inline double box_muller_radius(double u1) noexcept {
+[[nodiscard]] MCR_HD inline double box_muller_radius(double u1) noexcept {
   return std::sqrt(-2.0 * math::log(u1));
 }
-[[nodiscard]] inline math::SinCos box_muller_angle(double u2) noexcept {
+[[nodiscard]] MCR_HD inline math::SinCos box_muller_angle(double u2) noexcept {
   return math::sincos_2pi(u2);
 }
 

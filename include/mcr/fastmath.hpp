@@ -20,29 +20,53 @@
 // With the compiler's default, a * b + c may or may not become an FMA at the
 // backend's discretion, separately at each site, so the batch kernels and the
 // one-path reference rounded differently for some paths.
+//
+// CUDA: every function here is __host__ __device__ when nvcc compiles it
+// (MCR_HD), so the GPU backend (mcr/cuda.hpp) runs the same expressions. In
+// device code muladd is __fma_rn, or __dmul_rn then __dadd_rn, which nvcc
+// never contracts, so the GPU rounds exactly as the CPU it is built to match.
 
 #include <bit>
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
 
+#if defined(__CUDACC__)
+#define MCR_HD __host__ __device__
+#else
+#define MCR_HD
+#endif
+
 namespace mcr::math {
 
 // a * b + c: fused (one rounding) where the hardware has FMA, two roundings
 // where it does not. The choice is made here, the same for every call site.
 // Define MCR_NO_FMA to force the unfused form (to test it on FMA hardware).
-#if !defined(MCR_NO_FMA) && (defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64))
+// MCR_FUSED_MULADD=0 or 1 overrides the detection; the CUDA build sets it to
+// what the host compiler detects, since a GPU always has FMA but must round
+// like its host.
+#if defined(MCR_FUSED_MULADD)
+inline constexpr bool kFusedMulAdd = MCR_FUSED_MULADD != 0;
+#elif !defined(MCR_NO_FMA) && (defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64))
 inline constexpr bool kFusedMulAdd = true;
 #else
 inline constexpr bool kFusedMulAdd = false;
 #endif
 
-[[nodiscard]] inline double muladd(double a, double b, double c) noexcept {
+[[nodiscard]] MCR_HD inline double muladd(double a, double b, double c) noexcept {
+#if defined(__CUDA_ARCH__)
+  if constexpr (kFusedMulAdd) {
+    return __fma_rn(a, b, c);
+  } else {
+    return __dadd_rn(__dmul_rn(a, b), c);
+  }
+#else
   if constexpr (kFusedMulAdd) {
     return std::fma(a, b, c);
   } else {
     return a * b + c;
   }
+#endif
 }
 
 namespace detail {
@@ -64,7 +88,7 @@ inline constexpr std::uint64_t kMagicBits = 0x4338000000000000ULL;
 // Natural log of a positive, normal, finite x (the kernels give it uniforms in
 // [2^-53, 1] and asset prices). Zero, negative, subnormal, infinite and NaN
 // inputs give unspecified results.
-[[nodiscard]] inline double log(double x) noexcept {
+[[nodiscard]] MCR_HD inline double log(double x) noexcept {
   constexpr double ln2_hi = 6.93147180369123816490e-01;
   constexpr double ln2_lo = 1.90821492927058770002e-10;
   constexpr double Lg1 = 6.666666666666735130e-01;
@@ -98,7 +122,7 @@ inline constexpr std::uint64_t kMagicBits = 0x4338000000000000ULL;
 // e^x for any double: overflows to +inf above ~709.78, flushes to +0 below
 // ~-745.13, NaN in gives NaN out. Results in the subnormal range are rounded
 // once more than normal ones.
-[[nodiscard]] inline double exp(double x) noexcept {
+[[nodiscard]] MCR_HD inline double exp(double x) noexcept {
   constexpr double ln2_hi = 6.93147180369123816490e-01;
   constexpr double ln2_lo = 1.90821492927058770002e-10;
   constexpr double inv_ln2 = 1.44269504088896338700e+00;
@@ -138,7 +162,7 @@ struct SinCos {
 // sin(2 pi u) and cos(2 pi u) for u in [0, 1) (any finite u with |u| < 2^50
 // works). The reduction is exact: q = round(4u) and r = u - q/4 in [-1/8, 1/8]
 // have no rounding error, so only 2 pi r is rounded, once.
-[[nodiscard]] inline SinCos sincos_2pi(double u) noexcept {
+[[nodiscard]] MCR_HD inline SinCos sincos_2pi(double u) noexcept {
   constexpr double two_pi = 6.28318530717958647693;
   constexpr double S1 = -1.66666666666666324348e-01;
   constexpr double S2 = 8.33333333332248946124e-03;
@@ -178,25 +202,6 @@ struct SinCos {
   return {neg_s ? -s : s, neg_c ? -c : c};
 }
 
-namespace detail {
-
-// Chebyshev coefficients of F(t) = (y + k) erfcx(y), y = k (1 + t) / (1 - t),
-// k = 3.5, on t in [-1, 1) (y in [0, inf)), from interpolation at 23 Chebyshev
-// points computed with 50-digit mpmath. erfcx(y) = e^{y^2} erfc(y) is smooth
-// and tends to 1 / (y sqrt(pi)), so F is smooth up to t = 1 and degree 22
-// reaches the rounding floor (Phi(-x) within 7e-16 relative over x in [0, 38]).
-inline constexpr double kErfcxCheb[23] = {
-    1.526687770473027, -1.3233576807771161, 0.4717745274649548, -0.13849365251023676,
-    0.032897958759694215, -0.006027840106706338, 0.0007450768613394293, -2.808895819172916e-05,
-    -1.0543610441854546e-05, 2.1071256103931186e-06, -2.846814837531367e-09,
-    -5.4190067551376616e-08, 4.887266822526252e-09, 1.218471686508766e-09,
-    -2.233506931233315e-10, -2.865939299168533e-11, 8.51077924670911e-12, 8.020048449715942e-13,
-    -3.191846919681988e-13, -2.941501271173505e-14, 1.2176559752138328e-14,
-    1.3805928956365805e-15, -4.831009569085978e-16};
-inline constexpr double kErfcxScale = 3.5;
-
-}  // namespace detail
-
 // The standard normal CDF Phi(x), for any double (NaN in, NaN out). With
 // a = |x|, Phi(-a) = e^{-a^2/2} erfcx(a / sqrt 2) / 2, erfcx from its Chebyshev
 // series, and Phi(x) = 1 - Phi(-a) for x > 0. e^{-a^2/2} is split as
@@ -204,19 +209,40 @@ inline constexpr double kErfcxScale = 3.5;
 // 1/16, so h^2 is exact and a^2 is never rounded. Relative error within a few
 // ulp for x <= 0 (Phi underflows to 0 below about -38.5), absolute error within
 // about 1e-16 above. Branch-free like the rest, so it vectorises.
-[[nodiscard]] inline double norm_cdf(double x) noexcept {
+[[nodiscard]] MCR_HD inline double norm_cdf(double x) noexcept {
+  // Chebyshev coefficients of F(t) = (y + k) erfcx(y), y = k (1 + t) / (1 - t),
+  // k = 3.5, on t in [-1, 1) (y in [0, inf)), from interpolation at 23
+  // Chebyshev points computed with 50-digit mpmath. erfcx(y) = e^{y^2} erfc(y)
+  // is smooth and tends to 1 / (y sqrt(pi)), so F is smooth up to t = 1 and
+  // degree 22 reaches the rounding floor (Phi(-x) within 7e-16 relative over x
+  // in [0, 38]). In the function because CUDA device code cannot read
+  // namespace-scope constexpr arrays; static on the host, so it is not built
+  // on every call.
+#if defined(__CUDA_ARCH__)
+  constexpr double kCheb[23] = {
+#else
+  static constexpr double kCheb[23] = {
+#endif
+    1.526687770473027, -1.3233576807771161, 0.4717745274649548, -0.13849365251023676,
+    0.032897958759694215, -0.006027840106706338, 0.0007450768613394293, -2.808895819172916e-05,
+    -1.0543610441854546e-05, 2.1071256103931186e-06, -2.846814837531367e-09,
+    -5.4190067551376616e-08, 4.887266822526252e-09, 1.218471686508766e-09,
+    -2.233506931233315e-10, -2.865939299168533e-11, 8.51077924670911e-12, 8.020048449715942e-13,
+    -3.191846919681988e-13, -2.941501271173505e-14, 1.2176559752138328e-14,
+    1.3805928956365805e-15, -4.831009569085978e-16};
+  constexpr double kScale = 3.5;
   constexpr double kInvSqrt2 = 0.70710678118654752440;
   const double a = std::min(x < 0.0 ? -x : x, 40.0);  // NaN stays NaN
   const double y = a * kInvSqrt2;
-  const double t = (y - detail::kErfcxScale) / (y + detail::kErfcxScale);
+  const double t = (y - kScale) / (y + kScale);
   const double t2 = t + t;
   double b1 = 0.0, b2 = 0.0;
   for (int i = 22; i >= 1; --i) {
-    const double b0 = muladd(t2, b1, detail::kErfcxCheb[i] - b2);
+    const double b0 = muladd(t2, b1, kCheb[i] - b2);
     b2 = b1;
     b1 = b0;
   }
-  const double erfcx = muladd(t, b1, detail::kErfcxCheb[0] - b2) / (y + detail::kErfcxScale);
+  const double erfcx = muladd(t, b1, kCheb[0] - b2) / (y + kScale);
 
   const double v = a * 16.0;  // h = floor(16 a) / 16, exactly, for a <= 40
   double r = (v + detail::kMagic) - detail::kMagic;

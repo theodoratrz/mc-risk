@@ -69,8 +69,8 @@ struct McOptions {
 [[nodiscard]] inline double gbm_vol_term(double vol, double t) noexcept {
   return vol * std::sqrt(t);
 }
-[[nodiscard]] inline double gbm_step(double spot, double drift_term, double vol_term,
-                                     double z) noexcept {
+[[nodiscard]] MCR_HD inline double gbm_step(double spot, double drift_term, double vol_term,
+                                            double z) noexcept {
   return spot * math::exp(math::muladd(vol_term, z, drift_term));
 }
 
