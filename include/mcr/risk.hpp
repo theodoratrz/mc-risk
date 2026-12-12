@@ -429,14 +429,16 @@ inline constexpr std::uint64_t kPilotPaths = std::uint64_t{1} << 14;
       v[k] /= l(k, k);
     }
   };
+  const detail::PnlTerms terms(model, pf);
   for (int stage = 1; stage <= fit.cross_entropy_steps; ++stage) {
     const std::size_t nk = mix.size();
     std::vector<double> wp(np * na), resp(np * nk);
     std::vector<double> w(na * kBatch), prices(na * kBatch), a(nk * kBatch);
     for (std::size_t i = 0; i < np; i += kBatch) {
       const std::size_t m = std::min<std::size_t>(kBatch, np - i);
-      detail::mixture_batch(model, pf, mix, seed ^ (kStageSeed + static_cast<std::uint64_t>(stage)),
-                            i, m, w, prices, a, &x[i], &wt[i], &wp[i * na], &resp[i * nk]);
+      detail::mixture_batch(model, terms, mix,
+                            seed ^ (kStageSeed + static_cast<std::uint64_t>(stage)), i, m, w,
+                            prices, a, &x[i], &wt[i], &wp[i * na], &resp[i * nk]);
     }
     const double var = weighted_tail_risks(x, wt, conf, pool)[0].var;
     // Per component: its direction d (unit, in z) and, as e = L^-T d, the
@@ -563,7 +565,9 @@ struct RiskOptions {
 namespace detail {
 
 // Throws std::invalid_argument for option combinations simulate_risk rejects.
-inline void check_risk_options(std::uint64_t n_paths, const RiskOptions& opt) {
+inline void check_risk_options(const CorrelatedGbm& model, const Portfolio& pf,
+                               std::uint64_t n_paths, const RiskOptions& opt) {
+  check_portfolio(model, pf, "simulate_risk");
   if (opt.antithetic && n_paths % 2 != 0)
     throw std::invalid_argument("simulate_risk: antithetic pairs need an even path count");
   if (opt.antithetic && opt.importance_sampling)
@@ -727,7 +731,7 @@ struct RiskMerge {
                                         std::uint64_t n_paths, std::uint64_t seed,
                                         std::span<const double> confidences,
                                         ThreadPool* pool = nullptr, const RiskOptions& opt = {}) {
-  detail::check_risk_options(n_paths, opt);
+  detail::check_risk_options(model, pf, n_paths, opt);
   constexpr double kInf = std::numeric_limits<double>::infinity();
   RiskPlan plan;
   plan.n_paths = n_paths;
@@ -976,7 +980,7 @@ inline void widen_plan(RiskPlan& plan, std::span<const std::size_t> missed) {
                                               std::uint64_t n_paths, std::uint64_t seed,
                                               std::span<const double> confidences,
                                               ThreadPool* pool = nullptr, RiskOptions opt = {}) {
-  detail::check_risk_options(n_paths, opt);
+  detail::check_risk_options(model, pf, n_paths, opt);
   const bool bounded =
       opt.tail_memory == TailMemory::bounded ||
       (opt.tail_memory == TailMemory::automatic && n_paths >= kBoundedTailFrom);

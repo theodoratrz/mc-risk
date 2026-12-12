@@ -86,3 +86,50 @@ TEST(Golden, ResultBitsMatchTheRecordedOnes) {
   expect_bits(mixed.tails[0].var, want.mix_var999, "shift-mixture VaR 99.9%");
   expect_bits(mixed.tails[0].cvar, want.mix_cvar999, "shift-mixture CVaR 99.9%");
 }
+
+namespace {
+
+struct OptionGolden {
+  double var99, cvar99;            // plain, at 99%
+  double mix_var999, mix_cvar999;  // shift mixture, at 99.9%
+};
+
+constexpr OptionGolden kOptionsFused = {0x1.d8c2a86ede879p+8, 0x1.1dc0d6e816a43p+9,
+                                         0x1.58ef704c9647bp+9, 0x1.8286e7f9c5a14p+9};
+constexpr OptionGolden kOptionsUnfused = {0x1.d8c2a86ede875p+8, 0x1.1dc0d6e816a44p+9,
+                                           0x1.58ef704c96475p+9, 0x1.8286e7f9c5a13p+9};
+
+}  // namespace
+
+TEST(Golden, OptionBookBitsMatchTheRecordedOnes) {
+  // The option kernel adds math::log and math::norm_cdf, also built from IEEE
+  // operations and muladd only. Calls and puts on two of three assets, one
+  // expiring at the horizon, and a short straddle that loses both ways.
+  const OptionGolden& want = mcr::math::kFusedMulAdd ? kOptionsFused : kOptionsUnfused;
+  mcr::Matrix rho(3, 3);
+  const double r[3][3] = {{1.0, 0.6, -0.3}, {0.6, 1.0, 0.2}, {-0.3, 0.2, 1.0}};
+  for (std::size_t i = 0; i < 3; ++i)
+    for (std::size_t j = 0; j < 3; ++j) rho(i, j) = r[i][j];
+  const double h = 10.0 / 252.0;
+  const mcr::CorrelatedGbm model({{100.0, 0.05, 0.25}, {40.0, 0.02, 0.4}, {250.0, 0.08, 0.15}},
+                                 rho, h);
+  using K = mcr::OptionKind;
+  const mcr::Portfolio pf{{10.0, 0.0, -3.0},
+                          {{0, K::call, 100.0, 0.25, -40.0},
+                           {0, K::put, 100.0, 0.25, -50.0},
+                           {1, K::put, 40.0, h, -50.0},
+                           {2, K::call, 260.0, 1.0, 20.0}},
+                          0.03};
+  const double conf[] = {0.99};
+  const auto plain = mcr::simulate_risk(model, pf, 300'000, 2024, conf);
+  expect_bits(plain.tails[0].var, want.var99, "options VaR 99%");
+  expect_bits(plain.tails[0].cvar, want.cvar99, "options CVaR 99%");
+
+  mcr::RiskOptions is;
+  is.importance_sampling = true;
+  is.shift_mixture = true;
+  const double deep[] = {0.999};
+  const auto mixed = mcr::simulate_risk(model, pf, 300'000, 2024, deep, nullptr, is);
+  expect_bits(mixed.tails[0].var, want.mix_var999, "options shift-mixture VaR 99.9%");
+  expect_bits(mixed.tails[0].cvar, want.mix_cvar999, "options shift-mixture CVaR 99.9%");
+}
