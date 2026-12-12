@@ -14,7 +14,9 @@ coordinator ──publish──▶ Pub/Sub "shards" ──▶ workers (mcr_risk 
 
 ## Run it locally
 
-From `pipeline/`:
+`./run-local.sh` starts all of it, with the dashboard on <http://localhost:5173>;
+`./run-local.sh demo` submits a run with a crash and an error to watch, and
+`./run-local.sh down` stops it and deletes its data. By hand, from `pipeline/`:
 
 ```sh
 docker compose up -d --build --scale worker=4
