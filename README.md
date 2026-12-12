@@ -6,27 +6,89 @@ bit-reproducible regardless of thread count or scheduling, and (with no libm in
 the simulation) across CPUs, operating systems and compilers that agree on
 whether to use FMA.
 
-Status: early. A single-asset GBM pricer validated against Black-Scholes, and
-correlated multi-asset GBM with portfolio VaR and CVaR validated against exact
-lognormal closed forms. Both run batched and vectorised on a thread pool, about
-4.4x the single-thread speed of the first version (1 and 50 assets alike), and
-give bit-identical results for any thread count. The pricer has antithetic
-sampling and a control variate, together 2.6x to 265x more efficient than plain
-sampling depending on the option. The risk report has antithetic sampling too:
-it makes the P&L mean 15x to 21x more precise for short horizons and values
-about 1.4x faster, but does not narrow VaR or CVaR. Importance sampling does:
-on a 10-asset book it is about 33x more efficient for VaR at 99% and 230x at
-99.9%, and more again for CVaR. For books whose losses come from several
-directions (short baskets, pair trades over long horizons) an optional mixture
-of shifts, fitted by a pilot, raises the VaR variance reduction at 99.9% from
-1x-11x to 140x-233x.
+## What it does
+
+- **Prices options** on one GBM asset, checked against Black-Scholes, with
+  antithetic sampling and a control variate: together 2.6x to 265x less compute
+  for the same accuracy, depending on the option.
+- **Measures portfolio risk**: correlated multi-asset GBM, P&L of a long/short
+  book, VaR and CVaR, checked against exact lognormal closed forms.
+- **Runs fast**: batched, vectorised kernels with its own `log`/`exp`/`sincos`,
+  4.3x to 7.3x the single-thread speed of the first version; about 700M
+  option paths/s and 100M ten-asset risk paths/s on 10 cores.
+- **Samples the tail where it matters**: importance sampling makes VaR at 99.9%
+  about 230x cheaper on a 10-asset book (CVaR 950x), and a fitted mixture of
+  shifts handles books whose losses come from several directions (short
+  baskets, pair trades), where one shift gets 1x to 11x and the mixture 140x to
+  233x.
+- **Reproduces bit for bit**: every result is the same for any thread count,
+  and golden tests pin the bits across CPUs and compilers.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/speedup-dark.svg">
+  <img alt="Single-thread throughput against the first version: GBM call 4.4x, P&L 1 asset 7.3x, 10 assets 5.1x, 50 assets 4.3x" src="docs/img/speedup-light.svg">
+</picture>
+
+## Usage
+
+Header-only (`include/mcr`), C++20. Link the `mcr` CMake target, which also sets
+`-ffp-contract=off` (see Design).
+
+```cpp
+#include "mcr/gbm.hpp"
+#include "mcr/risk.hpp"
+#include "mcr/thread_pool.hpp"
+
+mcr::ThreadPool pool(8);
+
+// Price a call with antithetic pairs and a control variate.
+const mcr::bs::Params p{100.0, 105.0, 0.03, 0.25, 1.0};  // spot, strike, rate, vol, expiry
+const auto call = mcr::price_gbm(p, mcr::CallPayoff{p.strike}, 10'000'000, /*seed=*/42, &pool,
+                                 {.antithetic = true, .control_variate = true});
+
+// 10-day VaR and CVaR of a long/short book, importance sampled.
+mcr::Matrix rho(2, 2);
+rho(0, 0) = rho(1, 1) = 1.0;
+rho(0, 1) = rho(1, 0) = 0.6;
+const mcr::CorrelatedGbm model({{100.0, 0.07, 0.25}, {80.0, 0.04, 0.35}}, rho, 10.0 / 252.0);
+const mcr::Portfolio book{{100.0, -50.0}};  // units per asset; negative = short
+const double confidences[] = {0.99, 0.999};
+mcr::RiskOptions opt;
+opt.importance_sampling = true;  // and opt.shift_mixture = true for short-heavy books
+const auto report = mcr::simulate_risk(model, book, 2'000'000, /*seed=*/42, confidences, &pool, opt);
+for (const auto& t : report.tails)
+  std::printf("%.1f%%: VaR %.2f, CVaR %.2f\n", 100 * t.confidence, t.var, t.cvar);
+```
+
+The same seed gives the same bits with any pool size or none.
 
 ## Design
+
+### Reproducibility
 
 - **Counter-based RNG** (`mcr/philox.hpp`): Philox4x32-10, implemented from the
   Random123 paper and checked against its reference vectors with `static_assert`.
   Path `i` uses stream `i`, so there is no shared RNG state to synchronise.
 - **Box-Muller normals** from 53-bit uniforms (tails reach roughly 8 sigma).
+- **Deterministic chunked reduction** (`mcr/parallel.hpp`): paths are cut into
+  chunks of 16384, a constant independent of the thread count. Each chunk reduces
+  into its own slot and the slots are merged in chunk order on the caller, so
+  every floating-point operation and its order is fixed by `n` alone. The serial
+  path (no pool) uses the same chunks, so `price_gbm`, `simulate_pnl` and
+  `simulate_risk` give the same bits with no pool or a pool of any size. The
+  chunked mean differs from one sequential Welford pass only by rounding.
+- **Explicit FMA policy**: the library builds with `-ffp-contract=off` and fuses
+  exactly where `math::muladd` does (`std::fma` on FMA hardware, `a * b + c`
+  otherwise). With the compiler's default, whether `x += a * b` became an FMA was
+  up to the backend at each site, and the batch kernel and the one-path reference
+  rounded differently on some paths. Since every remaining operation is a
+  correctly rounded IEEE one, result bits depend only on that FMA choice; golden
+  tests pin them for both settings.
+- **Mergeable accumulators** (`mcr/moments.hpp`): Welford with a parallel merge, so
+  per-thread chunks can be combined in a fixed order.
+
+### Speed
+
 - **Batched SoA kernels** (`mcr/gbm.hpp`, `mcr/multi_gbm.hpp`): paths go through
   in batches of 64, one stage at a time across the batch (Philox blocks,
   Box-Muller, `L z`, exp, payoff), so the CPU overlaps independent paths instead
@@ -41,30 +103,17 @@ of shifts, fitted by a pilot, raises the VaR variance reduction at 99.9% from
   kernel's time. `sincos_2pi` reduces exactly (on `u`, before multiplying by
   2 pi), so it is right at multiples of pi where `sin(2 * pi * u)` is not. All
   three are within 1 ulp of libm on the tested ranges.
-- **Explicit FMA policy**: the library builds with `-ffp-contract=off` and fuses
-  exactly where `math::muladd` does (`std::fma` on FMA hardware, `a * b + c`
-  otherwise). With the compiler's default, whether `x += a * b` became an FMA was
-  up to the backend at each site, and the batch kernel and the one-path reference
-  rounded differently on some paths. Since every remaining operation is a
-  correctly rounded IEEE one, result bits depend only on that FMA choice; golden
-  tests pin them for both settings.
 - **Lane-parallel Welford** (`LaneMoments`): value k goes to lane k mod 8 and the
   lanes merge in order, which removes the serial divide chain of a single
   accumulator.
-- **Mergeable accumulators** (`mcr/moments.hpp`): Welford with a parallel merge, so
-  per-thread chunks can be combined in a fixed order.
 - **Thread pool** (`mcr/thread_pool.hpp`): fixed size, one blocking
   `parallel_for`; the caller works too, tasks are handed out from an atomic
   counter, the first task exception is rethrown on the caller, and a nested call
   runs inline instead of deadlocking.
-- **Deterministic chunked reduction** (`mcr/parallel.hpp`): paths are cut into
-  chunks of 16384, a constant independent of the thread count. Each chunk reduces
-  into its own slot and the slots are merged in chunk order on the caller, so
-  every floating-point operation and its order is fixed by `n` alone. The serial
-  path (no pool) uses the same chunks, so `price_gbm`, `simulate_pnl` and
-  `simulate_risk` give the same bits with no pool or a pool of any size. The
-  chunked mean differs from one sequential Welford pass only by rounding.
 - **Concept-constrained payoffs** (`mcr::Payoff`) with no virtual calls in the loop.
+
+### Models and risk measures
+
 - **Closed-form Black-Scholes** (`mcr/black_scholes.hpp`) as ground truth.
 - **Correlated multi-asset GBM** (`mcr/multi_gbm.hpp`): Cholesky factor of the
   correlation matrix (`mcr/linalg.hpp`), one exact step to the horizon, `L z`
@@ -80,6 +129,13 @@ of shifts, fitted by a pilot, raises the VaR variance reduction at 99.9% from
   deepest requested quantile, keeps the values at or below it (in parallel,
   chunk by chunk) and selects over those, about 1.4% of the sample at 99%. Same
   bits as a full selection; if the pivot ever falls short it does the full one.
+- **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
+  covariance, single-asset VaR/CVaR for long and short positions, and the
+  inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
+  the importance-sampling shift is platform-independent).
+
+### Variance reduction
+
 - **Variance reduction in the pricer** (`McOptions` in `mcr/gbm.hpp`), either
   or both:
   - *Antithetic*: each Philox stream's normal `z` is used as `z` and `-z`, and
@@ -142,10 +198,212 @@ of shifts, fitted by a pilot, raises the VaR variance reduction at 99.9% from
   when the cap cuts off many similar directions it covers them all at once. The
   design-point search uses `math::exp`, so mixtures, like everything else, have
   the same bits on every platform.
-- **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
-  covariance, single-asset VaR/CVaR for long and short positions, and the
-  inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
-  the importance-sampling shift is platform-independent).
+
+## Results
+
+Release `-O3`, no `-march=native`, mean of 5 repetitions, Apple A18 Pro (Mac17,5).
+The figures are drawn from these tables by `docs/plots/make_plots.py`.
+
+### Speed
+
+Single thread:
+
+| Benchmark | step 1, Apple Clang 17 | step 2, Apple Clang 21 | step 3 (batched, SIMD), Apple Clang 21 |
+|---|---|---|---|
+| Philox4x32-10 block (latency-bound loop) | 7.0 ns | 7.2 ns | 6.8 ns |
+| Standard normal (`PhiloxRng::normal`) | 14.9 ns (68M/s) | 13.8 ns (73M/s) | 8.0 ns (125M/s) |
+| GBM call, 1M paths | 27.6M paths/s | 27.9M paths/s | 121M paths/s (4.3x) |
+| Correlated GBM P&L, 1 asset | 18.0M paths/s | 27.1M paths/s | 132M paths/s |
+| Correlated GBM P&L, 10 assets | 4.09M paths/s | 5.18M paths/s | 20.9M paths/s (4.0x) |
+| Correlated GBM P&L, 50 assets | 0.74M paths/s | 0.91M paths/s | 3.21M paths/s (3.5x) |
+| VaR + CVaR at 99%, 10M samples, full selection | 73 ms | 68 ms | 66 ms |
+| VaR + CVaR at 99%, 10M samples, `tail_risks` | | | 7.8 ms (8.5x) |
+
+The ratios in the step 3 column are against step 2 (same compiler). Between
+steps 1 and 2 the multi-asset code did not change; that 1.3-1.5x is the compiler
+upgrade. A 2-vCPU cloud VM with GCC 13 ran the first three rows of step 1 at
+~13 ns, ~31 ns and ~13.6M paths/s.
+
+How step 3 got there, single-asset pricer, measured at each stage:
+
+| Change | GBM call, 1 thread | Why |
+|---|---|---|
+| step 2 | 27.9M paths/s | one path at a time: a ~140-cycle dependency chain per path |
+| batches of 16, stage by stage | 46.5M | independent paths overlap; 8-lane Welford removes the divide chain |
+| own `log`/`exp`/`sincos` | 87.7M | libm was ~65% of the time and blocked vectorisation |
+| SoA Philox, batches of 64 | 133M | Philox was 58% after that; it needs ~64 streams to hide its 10-round chain (16 is slower than scalar) |
+| explicit `muladd`, contraction off | 121-133M | correctness fix (see Design); the run-to-run spread covers the difference |
+
+Tried and dropped, with numbers: vector-extension Philox (1.56x on Philox alone at
+16 lanes, worse at 32 from register spills, and less portable than the SoA
+form); register-blocked `L z` (the best variant made that loop a third faster,
+about 7% of a 50-asset path; the 4x8 variant spilled registers and was slower);
+an arena allocator (`malloc` does not show in the threaded risk report's
+profile and `memset`/`memmove` are under 0.2% of samples: nothing to win).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/threads-dark.svg">
+  <img alt="Thread scaling: step 3 reaches 699M GBM paths/s and 107M risk paths/s on 10 threads, against 126M and 24M in step 2" src="docs/img/threads-light.svg">
+</picture>
+
+Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
+serial path with no pool):
+
+| Threads | GBM call, 10M paths, step 2 | step 3 | Risk report, 10 assets, 2M paths, 99%, step 2 | step 3 |
+|---|---|---|---|---|
+| none | 26.9M paths/s | 123M paths/s | 4.63M paths/s (432 ms) | 19.9M paths/s (101 ms) |
+| 1 | 28.5M | 123M (1.0x) | 4.77M | 19.7M (1.0x) |
+| 2 | 50.6M | 241M (2.0x) | 9.86M | 38.9M (2.0x) |
+| 4 | 81.7M | 443M (3.6x) | 18.0M | 70.5M (3.6x) |
+| 8 | 134M | 640M (5.2x) | 21.8M | 96.1M (4.9x) |
+| 10 | 126M | 699M (5.7x) | 24.2M | 107M (5.4x) |
+
+Scaling flattens past four threads because the remaining cores are efficiency
+cores. In step 2 the risk report's serial part (zero-filling the 16 MB P&L
+buffer and a full `nth_element`) held it to 5.2x; step 3 leaves the buffer
+uninitialised for the workers to fill and filters the tail in parallel.
+
+### Variance reduction in the pricer
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/pricer-variance-reduction-dark.svg">
+  <img alt="Pricer efficiency gains: antithetic, control variate and both, for four options; both reaches 45x at the money and 265x for the in-the-money put" src="docs/img/pricer-variance-reduction-light.svg">
+</picture>
+
+1M payoffs per run, one thread. Efficiency gain =
+(plain variance x plain time) / (method variance x method time): how much less
+compute the same accuracy needs. S0 = 100, r = 5%, vol = 20%, T = 1.
+
+| Option | Antithetic | Control variate | Both |
+|---|---|---|---|
+| ATM call | 3.3x (variance 2.0x, speed 1.65x) | 6.6x (6.9x, 0.96x) | 45x (28x, 1.59x) |
+| OTM call, K = 130 | 1.8x (1.07x, 1.65x) | 1.6x (1.7x, 0.96x) | 21x (13x, 1.59x) |
+| Deep OTM call, K = 160 | 1.6x (0.98x, 1.58x) | 1.1x (1.1x, 0.96x) | 2.6x (1.65x, 1.60x) |
+| ITM put, K = 120 | 22x (13x, 1.67x) | 6.6x (6.8x, 0.97x) | 265x (164x, 1.62x) |
+
+Antithetic pays mostly through speed when the payoff is far from linear in `z`
+(OTM calls), and through variance when it is nearly linear (the ITM put). The
+two together do far better than their product: the antithetic pair removes the
+odd part of the payoff, and what is left is mostly explained by the even part
+of the terminal spot, which is exactly the control. Deep out of the money,
+little of the payoff is explained by either, and importance sampling would be
+the tool.
+
+### Antithetic risk
+
+1M P&L values per run, one thread, 99% VaR/CVaR:
+
+| Assets | Plain | Antithetic | Speed |
+|---|---|---|---|
+| 1 | 9.25 ms | 6.70 ms | 1.38x |
+| 10 | 50.4 ms | 34.9 ms | 1.44x |
+| 50 | 317 ms | 202 ms | 1.57x |
+
+Over 400 runs of 20k values, the spread of the P&L mean shrinks 15.6x (one
+asset, 10 days) and 21x (10 assets, 10 days): over a short horizon the P&L is
+nearly linear in `z`, and the pair cancels the linear part. Over one year at
+60% vol it shrinks only 1.6x. The spread of VaR and CVaR changes by -10% to +5%,
+within noise: the tail is one-sided, and the partner of a tail loss is almost
+never in the tail, so the pairing tells the quantile little. For VaR the gain is
+the speed alone; importance sampling is the tool there. The plain risk path is
+unchanged in speed (within 1%).
+
+### Importance sampling for VaR and CVaR
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/importance-sampling-dark.svg">
+  <img alt="Variance reduction from importance sampling on a 10-asset book: VaR 10x at 95% to 2400x at 99.99%, CVaR 28x to 7900x" src="docs/img/importance-sampling-light.svg">
+</picture>
+
+Time, one thread, 1M paths, 99%:
+
+| Assets | Plain | Importance sampled | Time ratio |
+|---|---|---|---|
+| 1 | 9.15 ms | 17.8 ms | 0.51x |
+| 10 | 50.2 ms | 60.3 ms | 0.83x |
+| 50 | 315 ms | 336 ms | 0.94x |
+
+The extra time is the weighted tail (about 8 ms per 1M paths: sorting the
+65k-value sample that brackets VaR, the split pass and the bracket's sort), a
+fixed cost that matters only when paths are cheap. Spread of 200 runs of 20k
+paths each, plain over importance sampled, as a variance ratio, and the
+efficiency gain (variance ratio x time ratio) in brackets. Long 100 units of one
+asset (vol 30%), and a 10-asset book long 7 and short 3 (vols 15% to 42%,
+correlation 0.3), both over 10 days:
+
+| Confidence | 1 asset, VaR | 1 asset, CVaR | 10 assets, VaR | 10 assets, CVaR |
+|---|---|---|---|---|
+| 95% | 9x (4.6x) | 26x (13x) | 10x (8.3x) | 28x (23x) |
+| 99% | 36x (19x) | 127x (65x) | 40x (33x) | 134x (112x) |
+| 99.9% | 271x (140x) | 998x (510x) | 276x (230x) | 1143x (950x) |
+| 99.99% | 2800x (1400x) | 8100x (4100x) | 2400x (2000x) | 7900x (6600x) |
+
+Each ratio is uncertain by about 15% (200 runs). The gain grows with the
+confidence because plain sampling sees only `n (1 - alpha)` tail paths, 2 of
+20k at 99.99%, while the shifted run puts about half its paths there. CVaR
+gains more than VaR: it averages over all of them. The importance-sampled
+means agree with the exact values to within their error at every level; plain
+sampling at 99.99% is biased (2013 against an exact 1982) as well as noisy.
+Each run here uses the shift for its own confidence; one report at several
+confidences uses the deepest one's, which costs the shallower ones some of
+their gain.
+
+### Mixture of shifts
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/z-space-dark.svg">
+  <img alt="Paths of three schemes on a two-asset short basket: plain sampling puts none in the loss region, the single shift 598 worth 65 evenly weighted paths, the mixture 729 worth 280" src="docs/img/z-space-light.svg">
+</picture>
+
+Each panel draws 1,500 paths for a book short two uncorrelated assets over a
+year, with the loss region beyond the 99.9% VaR shaded. Plain sampling puts no
+paths there. The single shift aims between the two ways this book loses (either
+asset jumping), so its paths in the region carry very uneven weights and are
+worth only 65 evenly weighted ones. The mixture centres a component on each
+(and one where both move), and its tail paths are worth 280.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/shift-mixture-dark.svg">
+  <img alt="Single shift against mixture of shifts at 99.9%: short baskets of 2, 4 and 10 go from 1x-11x to 140x-233x, the pair trade from 5x to 203x; short 50 and long 4 are unchanged" src="docs/img/shift-mixture-light.svg">
+</picture>
+
+Shift mixture against the single shift, over one year: short baskets of
+uncorrelated assets (vol 60%, one unit short each), a pair trade (long one,
+short another, correlation 0.9, vol 40%) and a long basket for contrast.
+Variance ratio against plain sampling over 200 runs of 20k paths, and the
+mixture's components (including the defensive one):
+
+| Book | Components | 99% VaR, single / mixture | 99.9% VaR, single / mixture | 99.9% CVaR, single / mixture |
+|---|---|---|---|---|
+| Short 2 | 4 | 7x / 33x | 11x / 233x | 21x / 944x |
+| Short 4 | 6 | 4x / 23x | 4x / 190x | 7x / 871x |
+| Short 10 | 12 | 2x / 3x | 1x / 140x | 2x / 530x |
+| Short 50 | 18 | 11x / 9x | 13x / 12x | 12x / 27x |
+| Pair | 2 | 5x / 24x | 5x / 203x | 12x / 1128x |
+| Long 4 | 2 | 23x / 17x | 202x / 183x | 675x / 720x |
+
+Time for 1M paths at 99.9%, one thread, including the pilot (about 4 to 7 ms)
+and the mixture weights (each component's density at every path, so the cost
+grows with components x assets):
+
+| Short basket | Single shift | Mixture | Mixture efficiency over single at 99.9%, VaR / CVaR |
+|---|---|---|---|
+| 4 assets | 28.9 ms | 54.3 ms | 25x / 71x |
+| 10 assets | 59.5 ms | 111 ms | 75x / 177x |
+| 50 assets | 332 ms | 523 ms | 0.6x / 1.5x |
+
+The mixture is for books with a few loss directions. At 99% on the 10-asset
+basket the tail is one broad region rather than separate ones, and no Gaussian
+shift fits it well. With 50 symmetric directions the 16-component cap covers
+a third of them (a cap of 64 measured 49x at 99.9%, at about three times the
+cost per path). On long books one shift already fits, and the mixture only
+adds its cost. So it is an option, not the default.
+
+Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
+`baseline` is an earlier run of its first three rows, within 5%),
+`step2-threads`, `step3-simd`, `step4-variance-reduction`,
+`step4-risk-antithetic`, `step4-risk-importance` and
+`step4-risk-shift-mixture`.
 
 ## Build and test
 
@@ -167,6 +425,9 @@ ASan built by Apple Clang 17 hangs at startup on macOS 26 (in the runtime, befor
 CI builds and tests with GCC and Clang in Release, under ASan+UBSan and under
 TSan, plus GCC with `-march=native` for the FMA path on x86
 (`.github/workflows/ci.yml`).
+
+Regenerating the figures needs matplotlib (`python3 -m pip install matplotlib
+numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`.
 
 ## What the tests check
 
@@ -239,168 +500,7 @@ TSan, plus GCC with `-march=native` for the FMA path on x86
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
   p = 1e-300 to 1 - 1e-10
 
-## Benchmarks (Release `-O3`, no `-march=native`, mean of 5 repetitions)
-
-Single thread, Apple A18 Pro (Mac17,5):
-
-| Benchmark | step 1, Apple Clang 17 | step 2, Apple Clang 21 | step 3 (batched, SIMD), Apple Clang 21 |
-|---|---|---|---|
-| Philox4x32-10 block (latency-bound loop) | 7.0 ns | 7.2 ns | 6.8 ns |
-| Standard normal (`PhiloxRng::normal`) | 14.9 ns (68M/s) | 13.8 ns (73M/s) | 8.0 ns (125M/s) |
-| GBM call, 1M paths | 27.6M paths/s | 27.9M paths/s | 121M paths/s (4.3x) |
-| Correlated GBM P&L, 1 asset | 18.0M paths/s | 27.1M paths/s | 132M paths/s |
-| Correlated GBM P&L, 10 assets | 4.09M paths/s | 5.18M paths/s | 20.9M paths/s (4.0x) |
-| Correlated GBM P&L, 50 assets | 0.74M paths/s | 0.91M paths/s | 3.21M paths/s (3.5x) |
-| VaR + CVaR at 99%, 10M samples, full selection | 73 ms | 68 ms | 66 ms |
-| VaR + CVaR at 99%, 10M samples, `tail_risks` | | | 7.8 ms (8.5x) |
-
-The ratios in the step 3 column are against step 2 (same compiler). Between
-steps 1 and 2 the multi-asset code did not change; that 1.3-1.5x is the compiler
-upgrade. A 2-vCPU cloud VM with GCC 13 ran the first three rows of step 1 at
-~13 ns, ~31 ns and ~13.6M paths/s.
-
-How step 3 got there, single-asset pricer, measured at each stage:
-
-| Change | GBM call, 1 thread | Why |
-|---|---|---|
-| step 2 | 27.9M paths/s | one path at a time: a ~140-cycle dependency chain per path |
-| batches of 16, stage by stage | 46.5M | independent paths overlap; 8-lane Welford removes the divide chain |
-| own `log`/`exp`/`sincos` | 87.7M | libm was ~65% of the time and blocked vectorisation |
-| SoA Philox, batches of 64 | 133M | Philox was 58% after that; it needs ~64 streams to hide its 10-round chain (16 is slower than scalar) |
-| explicit `muladd`, contraction off | 121-133M | correctness fix (see Design); the run-to-run spread covers the difference |
-
-Tried and dropped, with numbers: vector-extension Philox (1.56x on Philox alone at
-16 lanes, worse at 32 from register spills, and less portable than the SoA
-form); register-blocked `L z` (the best variant made that loop a third faster,
-about 7% of a 50-asset path; the 4x8 variant spilled registers and was slower);
-an arena allocator (`malloc` does not show in the threaded risk report's
-profile and `memset`/`memmove` are under 0.2% of samples: nothing to win).
-
-Variance reduction (step 4), 1M payoffs per run, one thread. Efficiency gain =
-(plain variance x plain time) / (method variance x method time): how much less
-compute the same accuracy needs. S0 = 100, r = 5%, vol = 20%, T = 1.
-
-| Option | Antithetic | Control variate | Both |
-|---|---|---|---|
-| ATM call | 3.3x (variance 2.0x, speed 1.65x) | 6.6x (6.9x, 0.96x) | 45x (28x, 1.59x) |
-| OTM call, K = 130 | 1.8x (1.07x, 1.65x) | 1.6x (1.7x, 0.96x) | 21x (13x, 1.59x) |
-| Deep OTM call, K = 160 | 1.6x (0.98x, 1.58x) | 1.1x (1.1x, 0.96x) | 2.6x (1.65x, 1.60x) |
-| ITM put, K = 120 | 22x (13x, 1.67x) | 6.6x (6.8x, 0.97x) | 265x (164x, 1.62x) |
-
-Antithetic pays mostly through speed when the payoff is far from linear in `z`
-(OTM calls), and through variance when it is nearly linear (the ITM put). The
-two together do far better than their product: the antithetic pair removes the
-odd part of the payoff, and what is left is mostly explained by the even part
-of the terminal spot, which is exactly the control. Deep out of the money,
-little of the payoff is explained by either, and importance sampling would be
-the tool.
-
-Antithetic risk report, 1M P&L values per run, one thread, 99% VaR/CVaR:
-
-| Assets | Plain | Antithetic | Speed |
-|---|---|---|---|
-| 1 | 9.25 ms | 6.70 ms | 1.38x |
-| 10 | 50.4 ms | 34.9 ms | 1.44x |
-| 50 | 317 ms | 202 ms | 1.57x |
-
-Over 400 runs of 20k values, the spread of the P&L mean shrinks 15.6x (one
-asset, 10 days) and 21x (10 assets, 10 days): over a short horizon the P&L is
-nearly linear in `z`, and the pair cancels the linear part. Over one year at
-60% vol it shrinks only 1.6x. The spread of VaR and CVaR changes by -10% to +5%,
-within noise: the tail is one-sided, and the partner of a tail loss is almost
-never in the tail, so the pairing tells the quantile little. For VaR the gain is
-the speed alone; importance sampling is the tool there. The plain risk path is
-unchanged in speed (within 1%).
-
-Importance-sampled risk report, one thread, 1M paths, 99%:
-
-| Assets | Plain | Importance sampled | Time ratio |
-|---|---|---|---|
-| 1 | 9.15 ms | 17.8 ms | 0.51x |
-| 10 | 50.2 ms | 60.3 ms | 0.83x |
-| 50 | 315 ms | 336 ms | 0.94x |
-
-The extra time is the weighted tail (about 8 ms per 1M paths: sorting the
-65k-value sample that brackets VaR, the split pass and the bracket's sort), a
-fixed cost that matters only when paths are cheap. Spread of 200 runs of 20k
-paths each, plain over importance sampled, as a variance ratio, and the
-efficiency gain (variance ratio x time ratio) in brackets. Long 100 units of one
-asset (vol 30%), and a 10-asset book long 7 and short 3 (vols 15% to 42%,
-correlation 0.3), both over 10 days:
-
-| Confidence | 1 asset, VaR | 1 asset, CVaR | 10 assets, VaR | 10 assets, CVaR |
-|---|---|---|---|---|
-| 95% | 9x (4.6x) | 26x (13x) | 10x (8.3x) | 28x (23x) |
-| 99% | 36x (19x) | 127x (65x) | 40x (33x) | 134x (112x) |
-| 99.9% | 271x (140x) | 998x (510x) | 276x (230x) | 1143x (950x) |
-| 99.99% | 2800x (1400x) | 8100x (4100x) | 2400x (2000x) | 7900x (6600x) |
-
-Each ratio is uncertain by about 15% (200 runs). The gain grows with the
-confidence because plain sampling sees only `n (1 - alpha)` tail paths, 2 of
-20k at 99.99%, while the shifted run puts about half its paths there. CVaR
-gains more than VaR: it averages over all of them. The importance-sampled
-means agree with the exact values to within their error at every level; plain
-sampling at 99.99% is biased (2013 against an exact 1982) as well as noisy.
-Each run here uses the shift for its own confidence; one report at several
-confidences uses the deepest one's, which costs the shallower ones some of
-their gain.
-
-Shift mixture against the single shift, over one year: short baskets of
-uncorrelated assets (vol 60%, one unit short each), a pair trade (long one,
-short another, correlation 0.9, vol 40%) and a long basket for contrast.
-Variance ratio against plain sampling over 200 runs of 20k paths, and the
-mixture's components (including the defensive one):
-
-| Book | Components | 99% VaR, single / mixture | 99.9% VaR, single / mixture | 99.9% CVaR, single / mixture |
-|---|---|---|---|---|
-| Short 2 | 4 | 7x / 33x | 11x / 233x | 21x / 944x |
-| Short 4 | 6 | 4x / 23x | 4x / 190x | 7x / 871x |
-| Short 10 | 12 | 2x / 3x | 1x / 140x | 2x / 530x |
-| Short 50 | 18 | 11x / 9x | 13x / 12x | 12x / 27x |
-| Pair | 2 | 5x / 24x | 5x / 203x | 12x / 1128x |
-| Long 4 | 2 | 23x / 17x | 202x / 183x | 675x / 720x |
-
-Time for 1M paths at 99.9%, one thread, including the pilot (about 4 to 7 ms)
-and the mixture weights (each component's density at every path, so the cost
-grows with components x assets):
-
-| Short basket | Single shift | Mixture | Mixture efficiency over single at 99.9%, VaR / CVaR |
-|---|---|---|---|
-| 4 assets | 28.9 ms | 54.3 ms | 25x / 71x |
-| 10 assets | 59.5 ms | 111 ms | 75x / 177x |
-| 50 assets | 332 ms | 523 ms | 0.6x / 1.5x |
-
-The mixture is for books with a few loss directions. At 99% on the 10-asset
-basket the tail is one broad region rather than separate ones, and no Gaussian
-shift fits it well. With 50 symmetric directions the 16-component cap covers
-a third of them (a cap of 64 measured 49x at 99.9%, at about three times the
-cost per path). On long books one shift already fits, and the mixture only
-adds its cost. So it is an option, not the default.
-
-Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
-serial path with no pool):
-
-| Threads | GBM call, 10M paths, step 2 | step 3 | Risk report, 10 assets, 2M paths, 99%, step 2 | step 3 |
-|---|---|---|---|---|
-| none | 26.9M paths/s | 123M paths/s | 4.63M paths/s (432 ms) | 19.9M paths/s (101 ms) |
-| 1 | 28.5M | 123M (1.0x) | 4.77M | 19.7M (1.0x) |
-| 2 | 50.6M | 241M (2.0x) | 9.86M | 38.9M (2.0x) |
-| 4 | 81.7M | 443M (3.6x) | 18.0M | 70.5M (3.6x) |
-| 8 | 134M | 640M (5.2x) | 21.8M | 96.1M (4.9x) |
-| 10 | 126M | 699M (5.7x) | 24.2M | 107M (5.4x) |
-
-Scaling flattens past four threads because the remaining cores are efficiency
-cores. In step 2 the risk report's serial part (zero-filling the 16 MB P&L
-buffer and a full `nth_element`) held it to 5.2x; step 3 leaves the buffer
-uninitialised for the workers to fill and filters the tail in parallel.
-
-Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
-`baseline` is an earlier run of its first three rows, within 5%),
-`step2-threads`, `step3-simd`, `step4-variance-reduction`,
-`step4-risk-antithetic`, `step4-risk-importance` and
-`step4-risk-shift-mixture`.
-
-## Known inefficiencies
+## Known limitations
 
 - VaR/CVaR keeps every P&L sample in memory (8 bytes per path): 16 MB for 2M
   paths, 8 GB for 1e9. A two-pass or streaming quantile would remove that.
@@ -424,6 +524,13 @@ Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 2. Thread pool with deterministic chunked reduction (TSan clean): done
 3. SoA layout, SIMD pass, profile-guided speedups: done (arena allocator
    measured and dropped: allocation does not show in profiles)
-4. Variance reduction (antithetic, control variates, importance sampling) with
-   measured gains: done
-5. Optional: CUDA backend, distributed shard runner with retry
+4. Variance reduction (antithetic, control variates, importance sampling with a
+   single shift or a fitted mixture) with measured gains: done
+5. Memory-bounded VaR/CVaR: a two-pass, histogram-bracketed tail so memory grows
+   with the tail rather than the path count, still exact and bit-identical
+6. Shard runner: chunk ranges as independent shards (processes or machines)
+   returning moments and tail candidates, merged in chunk order, with retry;
+   the same bits as one process
+7. Options in the portfolio (European, revalued at the horizon): nonlinear
+   books such as short straddles, where the shift mixture matters most
+8. Optional: CUDA backend (needs an NVIDIA machine to build and test)
