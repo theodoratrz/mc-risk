@@ -179,6 +179,31 @@ static void BM_RiskImportance(benchmark::State& st) {
 }
 BENCHMARK(BM_RiskImportance)->ArgsProduct({{0, 1}, {1, 10, 50}})->Unit(benchmark::kMillisecond);
 
+// Importance-sampled risk report at 99.9%, one thread, 1M paths, on a short
+// basket of arg 1 uncorrelated assets (vol 60%, one year), where losses come
+// from any one asset: single shift (arg 0 = 0) or fitted mixture (1), whose
+// time includes its three 16k-path pilot stages.
+static void BM_RiskShiftMixture(benchmark::State& st) {
+  const auto n_assets = static_cast<std::size_t>(st.range(1));
+  constexpr std::uint64_t kPaths = 1'000'000;
+  const mcr::CorrelatedGbm model(std::vector<mcr::Asset>(n_assets, {100.0, 0.05, 0.6}),
+                                 mcr::Matrix::identity(n_assets), 1.0);
+  const mcr::Portfolio pf{std::vector<double>(n_assets, -1.0)};
+  const double conf[] = {0.999};
+  mcr::RiskOptions opt;
+  opt.importance_sampling = true;
+  opt.shift_mixture = st.range(0) == 1;
+  std::size_t components = 0;
+  for (auto _ : st) {
+    auto r = mcr::simulate_risk(model, pf, kPaths, 42, conf, nullptr, opt);
+    components = r.shift_components;
+    benchmark::DoNotOptimize(r);
+  }
+  st.counters["components"] = static_cast<double>(components);
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // paths/sec
+}
+BENCHMARK(BM_RiskShiftMixture)->ArgsProduct({{0, 1}, {4, 10, 50}})->Unit(benchmark::kMillisecond);
+
 // ---- threading ----
 // Arg = pool size (0 = no pool). Wall-clock time: CPU time of the main thread
 // would hide the workers.

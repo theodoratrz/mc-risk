@@ -1,0 +1,38 @@
+Unable to determine clock rate from sysctl: hw.cpufrequency: No such file or directory
+This does not affect benchmark measurements, only the metadata output.
+***WARNING*** Failed to set thread affinity. Estimated CPU frequency may be incorrect.
+2026-12-11T23:53:45+00:00
+Running ./build/mcr_bench
+Run on (10 X 24 MHz CPU s)
+CPU Caches:
+  L1 Data 64 KiB
+  L1 Instruction 128 KiB
+  L2 Unified 4096 KiB (x10)
+Load Average: 2.70, 2.37, 2.36
+------------------------------------------------------------------------------------------
+Benchmark                                Time             CPU   Iterations UserCounters...
+------------------------------------------------------------------------------------------
+BM_RiskShiftMixture/0/4_mean          28.9 ms         28.9 ms            5 components=1 items_per_second=34.6438M/s
+BM_RiskShiftMixture/0/4_median        28.9 ms         28.9 ms            5 components=1 items_per_second=34.5828M/s
+BM_RiskShiftMixture/0/4_stddev       0.087 ms        0.086 ms            5 components=0 items_per_second=103.594k/s
+BM_RiskShiftMixture/0/4_cv            0.30 %          0.30 %             5 components=0.00% items_per_second=0.30%
+BM_RiskShiftMixture/1/4_mean          54.3 ms         54.3 ms            5 components=6 items_per_second=18.411M/s
+BM_RiskShiftMixture/1/4_median        54.4 ms         54.4 ms            5 components=6 items_per_second=18.385M/s
+BM_RiskShiftMixture/1/4_stddev       0.138 ms        0.138 ms            5 components=0 items_per_second=46.8989k/s
+BM_RiskShiftMixture/1/4_cv            0.25 %          0.25 %             5 components=0.00% items_per_second=0.25%
+BM_RiskShiftMixture/0/10_mean         59.5 ms         59.5 ms            5 components=1 items_per_second=16.8203M/s
+BM_RiskShiftMixture/0/10_median       59.5 ms         59.5 ms            5 components=1 items_per_second=16.7981M/s
+BM_RiskShiftMixture/0/10_stddev      0.131 ms        0.130 ms            5 components=0 items_per_second=36.8947k/s
+BM_RiskShiftMixture/0/10_cv           0.22 %          0.22 %             5 components=0.00% items_per_second=0.22%
+BM_RiskShiftMixture/1/10_mean          111 ms          111 ms            5 components=12 items_per_second=9.01005M/s
+BM_RiskShiftMixture/1/10_median        111 ms          111 ms            5 components=12 items_per_second=9.00706M/s
+BM_RiskShiftMixture/1/10_stddev      0.200 ms        0.200 ms            5 components=0 items_per_second=16.2524k/s
+BM_RiskShiftMixture/1/10_cv           0.18 %          0.18 %             5 components=0.00% items_per_second=0.18%
+BM_RiskShiftMixture/0/50_mean          332 ms          332 ms            5 components=1 items_per_second=3.00842M/s
+BM_RiskShiftMixture/0/50_median        332 ms          332 ms            5 components=1 items_per_second=3.00792M/s
+BM_RiskShiftMixture/0/50_stddev      0.413 ms        0.415 ms            5 components=0 items_per_second=3.76321k/s
+BM_RiskShiftMixture/0/50_cv           0.12 %          0.12 %             5 components=0.00% items_per_second=0.13%
+BM_RiskShiftMixture/1/50_mean          523 ms          523 ms            5 components=18 items_per_second=1.9108M/s
+BM_RiskShiftMixture/1/50_median        522 ms          522 ms            5 components=18 items_per_second=1.91732M/s
+BM_RiskShiftMixture/1/50_stddev       4.57 ms         4.36 ms            5 components=0 items_per_second=15.7842k/s
+BM_RiskShiftMixture/1/50_cv           0.87 %          0.83 %             5 components=0.00% items_per_second=0.83%

@@ -16,7 +16,10 @@ sampling depending on the option. The risk report has antithetic sampling too:
 it makes the P&L mean 15x to 21x more precise for short horizons and values
 about 1.4x faster, but does not narrow VaR or CVaR. Importance sampling does:
 on a 10-asset book it is about 33x more efficient for VaR at 99% and 230x at
-99.9%, and more again for CVaR.
+99.9%, and more again for CVaR. For books whose losses come from several
+directions (short baskets, pair trades over long horizons) an optional mixture
+of shifts, fitted by a pilot, raises the VaR variance reduction at 99.9% from
+1x-11x to 140x-233x.
 
 ## Design
 
@@ -115,6 +118,30 @@ on a 10-asset book it is about 33x more efficient for VaR at 99% and 230x at
   is not in the bracket it falls back to the whole sample. The P&L moments are
   left empty: weighted estimates of them are hundreds of times noisier than a
   plain run's.
+- **Mixture of shifts** (`RiskOptions::shift_mixture`; `ShiftMixture`,
+  `loss_design_points`, `loss_shift_mixture` in `mcr/multi_gbm.hpp`;
+  `fit_shift_mixture` in `mcr/risk.hpp`): a short position's P&L is concave in
+  `z`, so a short basket loses when any one asset jumps; its loss region has
+  several nearest points, and one shift between them reaches none. The mixture
+  draws each path's shift from several components (picked from the path's own
+  Philox stream, so paths stay pure functions of `(seed, i)`) and weights it by
+  the whole mixture density, the balance heuristic of multiple importance
+  sampling: `W = 1 / sum_k p_k exp(theta_k . z' - |theta_k|^2 / 2)`. It is
+  fitted in three 16k-path pilot stages: the single shift estimates the loss
+  level; the loss region's design points at that level (its locally nearest
+  points, found by the Hasofer-Lind-Rackwitz-Fiessler iteration from the
+  gradient's direction and each position's own loss direction) become the
+  components, weighted by their asymptotic tail mass; then two cross-entropy
+  updates move each component, along its own direction, to the mean of the
+  tail paths it is responsible for, and share the probability by their part of
+  the tail. Two safeguards came out of measurements: an unshifted component
+  with probability 10% bounds every weight by 10 (without it a 50-asset basket,
+  with more loss directions than the 16-component cap, came out biased low),
+  and the update is radial because a full 50-dimensional mean from 16k pilot
+  paths is mostly noise. The gradient's own design point is always kept, since
+  when the cap cuts off many similar directions it covers them all at once. The
+  design-point search uses `math::exp`, so mixtures, like everything else, have
+  the same bits on every platform.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
   inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
@@ -196,8 +223,18 @@ TSan, plus GCC with `-march=native` for the FMA path on x86
   within 0.4% of the closed form; a 10-asset book matches a 16M-path plain run;
   over 200 runs the VaR spread is >8x and the CVaR spread >15x smaller than
   plain, around the exact values; bit-identical across thread counts
-- Golden values: price, P&L moments, VaR and CVaR bits (plain, and
-  importance-sampled at 99.9%) recorded on ARM64 for both FMA settings,
+- Shift mixture: probabilities normalise and component picks follow them; a
+  one-component mixture is the single shift bit for bit; every path matches the
+  one-path reference for one component with the balance-heuristic weight, and
+  components are drawn in proportion; `E[W] = 1` and `E[W P&L]` is exact within
+  4 SE; one asset's only design point is exactly `-+Phi^-1(alpha)` at the exact
+  VaR; a short basket has one design point per asset, mirror images on the
+  loss surface; the defensive component bounds weights by 10; a 4-asset short
+  basket matches a 16M-path plain run; over 100 runs the mixture's VaR spread
+  is >4x smaller than the single shift's; bit-identical across thread counts
+- Golden values: price, P&L moments, VaR and CVaR bits (plain,
+  importance-sampled at 99.9%, and a shift mixture on a short basket) recorded
+  on ARM64 for both FMA settings,
   checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
   p = 1e-300 to 1 - 1e-10
@@ -308,6 +345,38 @@ Each run here uses the shift for its own confidence; one report at several
 confidences uses the deepest one's, which costs the shallower ones some of
 their gain.
 
+Shift mixture against the single shift, over one year: short baskets of
+uncorrelated assets (vol 60%, one unit short each), a pair trade (long one,
+short another, correlation 0.9, vol 40%) and a long basket for contrast.
+Variance ratio against plain sampling over 200 runs of 20k paths, and the
+mixture's components (including the defensive one):
+
+| Book | Components | 99% VaR, single / mixture | 99.9% VaR, single / mixture | 99.9% CVaR, single / mixture |
+|---|---|---|---|---|
+| Short 2 | 4 | 7x / 33x | 11x / 233x | 21x / 944x |
+| Short 4 | 6 | 4x / 23x | 4x / 190x | 7x / 871x |
+| Short 10 | 12 | 2x / 3x | 1x / 140x | 2x / 530x |
+| Short 50 | 18 | 11x / 9x | 13x / 12x | 12x / 27x |
+| Pair | 2 | 5x / 24x | 5x / 203x | 12x / 1128x |
+| Long 4 | 2 | 23x / 17x | 202x / 183x | 675x / 720x |
+
+Time for 1M paths at 99.9%, one thread, including the pilot (about 4 to 7 ms)
+and the mixture weights (each component's density at every path, so the cost
+grows with components x assets):
+
+| Short basket | Single shift | Mixture | Mixture efficiency over single at 99.9%, VaR / CVaR |
+|---|---|---|---|
+| 4 assets | 28.9 ms | 54.3 ms | 25x / 71x |
+| 10 assets | 59.5 ms | 111 ms | 75x / 177x |
+| 50 assets | 332 ms | 523 ms | 0.6x / 1.5x |
+
+The mixture is for books with a few loss directions. At 99% on the 10-asset
+basket the tail is one broad region rather than separate ones, and no Gaussian
+shift fits it well. With 50 symmetric directions the 16-component cap covers
+a third of them (a cap of 64 measured 49x at 99.9%, at about three times the
+cost per path). On long books one shift already fits, and the mixture only
+adds its cost. So it is an option, not the default.
+
 Threads (4 performance + 6 efficiency cores, wall-clock time; "none" is the
 serial path with no pool):
 
@@ -328,7 +397,8 @@ uninitialised for the workers to fill and filters the tail in parallel.
 Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 `baseline` is an earlier run of its first three rows, within 5%),
 `step2-threads`, `step3-simd`, `step4-variance-reduction`,
-`step4-risk-antithetic` and `step4-risk-importance`.
+`step4-risk-antithetic`, `step4-risk-importance` and
+`step4-risk-shift-mixture`.
 
 ## Known inefficiencies
 
@@ -343,10 +413,10 @@ Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
   pool); it does not show in profiles.
 - Importance sampling keeps a weight per path as well (16 bytes per path), and
   sorts its 65k-value bracketing sample on one thread (about 3 ms).
-- The importance-sampling shift is fixed by the linearised P&L. For a book
-  whose losses are far from linear in `z` (options, or a hedged book whose
-  loss comes from several directions) a single shift can miss part of the
-  tail; that would need a mixture of shifts or an optimised one.
+- A shift mixture has at most 16 shifted components, and every path evaluates
+  all of them: books with many equally likely loss directions (a large short
+  basket) get little from it. Shifts change only the mean, not the covariance,
+  so a broad tail region (a 10-asset short basket at 99%) is fitted poorly.
 
 ## Roadmap
 
