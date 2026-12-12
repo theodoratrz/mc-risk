@@ -34,8 +34,21 @@ class Moments {
     n_ += o.n_;
   }
 
+  // A Moments with exactly this state, as count(), mean() and m2() give it: for
+  // moving partial results between processes without changing their bits.
+  [[nodiscard]] static constexpr Moments from_state(std::uint64_t n, double mean,
+                                                    double m2) noexcept {
+    Moments m;
+    m.n_ = n;
+    m.mean_ = mean;
+    m.m2_ = m2;
+    return m;
+  }
+
   [[nodiscard]] constexpr std::uint64_t count() const noexcept { return n_; }
   [[nodiscard]] constexpr double mean() const noexcept { return mean_; }
+  // Sum of squared deviations from the mean.
+  [[nodiscard]] constexpr double m2() const noexcept { return m2_; }
   // Unbiased sample variance.
   [[nodiscard]] constexpr double variance() const noexcept {
     return n_ > 1 ? m2_ / static_cast<double>(n_ - 1) : 0.0;

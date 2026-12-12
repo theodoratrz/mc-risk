@@ -562,6 +562,31 @@ struct RiskOptions {
 
 namespace detail {
 
+// Throws std::invalid_argument for option combinations simulate_risk rejects.
+inline void check_risk_options(std::uint64_t n_paths, const RiskOptions& opt) {
+  if (opt.antithetic && n_paths % 2 != 0)
+    throw std::invalid_argument("simulate_risk: antithetic pairs need an even path count");
+  if (opt.antithetic && opt.importance_sampling)
+    throw std::invalid_argument("simulate_risk: antithetic and importance sampling do not combine");
+  if (opt.shift_mixture && !std::isnan(opt.importance_shift))
+    throw std::invalid_argument("simulate_risk: a shift mixture places its own shifts");
+}
+
+// The shifts an importance-sampled run draws from: one along the P&L gradient
+// (opt.importance_shift standard deviations, by default Phi^-1 of the deepest
+// confidence), or the fitted mixture.
+[[nodiscard]] inline ShiftMixture risk_shifts(const CorrelatedGbm& model, const Portfolio& pf,
+                                              std::span<const double> confidences,
+                                              std::uint64_t seed, ThreadPool* pool,
+                                              const RiskOptions& opt) {
+  double deepest = 0.5;
+  for (double c : confidences) deepest = std::max(deepest, c);
+  if (opt.shift_mixture && !confidences.empty())
+    return fit_shift_mixture(model, pf, deepest, seed, pool, opt.mixture_fit);
+  const double sd = std::isnan(opt.importance_shift) ? norm_inv(deepest) : opt.importance_shift;
+  return ShiftMixture({loss_shift(model, pf, sd)}, {1.0});
+}
+
 // Runs f(b) for every sample block b, on `pool` if given.
 template <class F>
 void for_each_sample_block(ThreadPool* pool, F&& f) {
@@ -573,35 +598,15 @@ void for_each_sample_block(ThreadPool* pool, F&& f) {
   }
 }
 
-// Each chunk's reduce(range) result, in chunk order, for merging by hand into
-// totals sized up front (reduce_chunks' growing total would briefly hold its
-// kept values two or three times over).
-template <class Part, class Reduce>
-[[nodiscard]] std::vector<Part> chunk_parts(ThreadPool* pool, std::uint64_t n, Reduce&& reduce) {
-  std::vector<Part> parts(static_cast<std::size_t>(chunk_count(n)));
-  for_each_chunk(pool, n, [&](std::uint64_t c, PathRange r) {
-    parts[static_cast<std::size_t>(c)] = reduce(r);
-  });
-  return parts;
-}
-
-[[nodiscard]] inline bool wants_bounded(TailMemory mode, std::uint64_t n) {
-  return mode == TailMemory::bounded ||
-         (mode == TailMemory::automatic && n >= kBoundedTailFrom);
-}
-
-// What one chunk contributes to a plain or antithetic run: its moments and, when
-// bounded, its values at or below the pivot.
+// The moments one chunk of a plain or antithetic run contributes.
 struct ChunkPart {
   Moments values;
   Moments pair_means;
-  std::vector<double> kept;
 };
 
 inline void merge_parts(ChunkPart& total, const ChunkPart& part) {
   total.values.merge(part.values);
   total.pair_means.merge(part.pair_means);
-  total.kept.insert(total.kept.end(), part.kept.begin(), part.kept.end());
 }
 
 // Simulates the paths (or antithetic pairs) of `r` into `slice` and measures them.
@@ -630,187 +635,387 @@ inline void merge_parts(ChunkPart& total, const ChunkPart& part) {
   return part;
 }
 
-// Plain or antithetic run that keeps only the values at or below a pivot read off
-// the simulated sample blocks. The candidates hold the m smallest values exactly
-// when tail_risks' would, and tail_from depends only on those, so the bits match
-// a full run. Returns false (leaving `report` unset) if the pivot falls short,
-// for the caller to rerun in full.
-[[nodiscard]] inline bool simulate_risk_bounded(const CorrelatedGbm& model, const Portfolio& pf,
-                                                std::uint64_t n, std::uint64_t seed,
-                                                std::span<const double> confidences,
-                                                std::span<const std::uint64_t> sizes,
-                                                std::uint64_t m_max, ThreadPool* pool,
-                                                bool antithetic, RiskReport& report) {
-  std::vector<double> sample(static_cast<std::size_t>(kMinSampled));
-  for_each_sample_block(pool, [&](std::uint64_t b) {
-    const std::uint64_t first = sample_start(b, n);
-    const std::span<double> dst(sample.data() + b * kBatch, kBatch);
-    if (antithetic)
-      simulate_pnl_antithetic(model, pf, seed, first / 2, (first + kBatch) / 2, dst);
-    else
-      simulate_pnl(model, pf, seed, first, first + kBatch, dst);
-  });
-  const double pivot = tail_pivot(sample, n, m_max);
-
-  const std::uint64_t per = antithetic ? 2 : 1;  // values per chunk unit
-  std::vector<ChunkPart> parts = chunk_parts<ChunkPart>(pool, n / per, [&](PathRange r) {
-    const auto count = static_cast<std::size_t>(per * (r.last - r.first));
-    const auto scratch = std::make_unique_for_overwrite<double[]>(count);
-    const std::span<double> slice(scratch.get(), count);
-    ChunkPart part = simulate_chunk(model, pf, seed, antithetic, r, slice);
-    for (double v : slice)
-      if (v <= pivot) part.kept.push_back(v);
-    return part;
-  });
-  ChunkPart total;
-  std::size_t kept = 0;
-  for (const ChunkPart& p : parts) kept += p.kept.size();
-  total.kept.reserve(kept);
-  for (ChunkPart& p : parts) {
-    merge_parts(total, p);
-    p = ChunkPart{};
+// Moves the vectors `parts[i].*member` into one, in order, releasing each part's
+// as it goes so the values are not held twice.
+template <class T, class Part, class Get>
+[[nodiscard]] std::vector<T> concatenate(std::vector<Part>& parts, Get&& get) {
+  if (parts.size() == 1) return std::move(get(parts[0]));
+  std::size_t total = 0;
+  for (Part& p : parts) total += get(p).size();
+  std::vector<T> out;
+  out.reserve(total);
+  for (Part& p : parts) {
+    std::vector<T>& v = get(p);
+    out.insert(out.end(), v.begin(), v.end());
+    std::vector<T>().swap(v);
   }
-  if (total.kept.size() < m_max) return false;
-
-  report.pnl = total.values;
-  report.mean_std_error = antithetic ? total.pair_means.std_error() : total.values.std_error();
-  report.tail_values_kept = total.kept.size();
-  for (std::size_t i = 0; i < confidences.size(); ++i)
-    report.tails.push_back(tail_from(total.kept, sizes[i], confidences[i]));
-  return true;
-}
-
-// Importance-sampled run that keeps, per confidence, only the weight below its
-// bracket and the values inside it, the bracket read off the simulated sample
-// blocks. Each chunk splits its values in path order and the splits merge in
-// chunk order, exactly as split_weighted over the full arrays, so the bits match
-// a full run. Returns false if VaR falls outside a bracket, for the caller to
-// rerun in full.
-[[nodiscard]] inline bool weighted_tails_bounded(const CorrelatedGbm& model, const Portfolio& pf,
-                                                 const ShiftMixture& mix, std::uint64_t n,
-                                                 std::uint64_t seed,
-                                                 std::span<const double> confidences,
-                                                 ThreadPool* pool, RiskReport& report) {
-  std::vector<double> sx(static_cast<std::size_t>(kMinSampled));
-  std::vector<double> sw(static_cast<std::size_t>(kMinSampled));
-  for_each_sample_block(pool, [&](std::uint64_t b) {
-    const std::uint64_t first = sample_start(b, n);
-    simulate_pnl_shifted(model, pf, mix, seed, first, first + kBatch,
-                         std::span<double>(sx.data() + b * kBatch, kBatch),
-                         std::span<double>(sw.data() + b * kBatch, kBatch));
-  });
-  std::vector<WeightedValue> sample;
-  sample.reserve(sx.size());
-  for (std::size_t i = 0; i < sx.size(); ++i) sample.push_back({sx[i], sw[i]});
-  const std::vector<Bracket> brackets = weighted_brackets(sample, n, confidences);
-
-  using Splits = std::vector<WeightedSplit>;
-  std::vector<Splits> parts = chunk_parts<Splits>(pool, n, [&](PathRange r) {
-    const auto count = static_cast<std::size_t>(r.last - r.first);
-    const auto x = std::make_unique_for_overwrite<double[]>(count);
-    const auto w = std::make_unique_for_overwrite<double[]>(count);
-    simulate_pnl_shifted(model, pf, mix, seed, r.first, r.last, std::span<double>(x.get(), count),
-                         std::span<double>(w.get(), count));
-    Splits part(brackets.size());
-    for (std::size_t k = 0; k < brackets.size(); ++k)
-      split_into(part[k], x.get(), w.get(), count, brackets[k].lo, brackets[k].hi);
-    return part;
-  });
-  Splits splits(brackets.size());
-  for (std::size_t k = 0; k < splits.size(); ++k) {
-    std::size_t inside = 0;
-    for (const Splits& p : parts) inside += p[k].inside.size();
-    splits[k].inside.reserve(inside);
-  }
-  for (Splits& p : parts) {
-    for (std::size_t k = 0; k < splits.size(); ++k) merge_split(splits[k], p[k]);
-    p = Splits{};
-  }
-
-  std::vector<TailRisk> tails(confidences.size());
-  std::uint64_t kept = 0;
-  for (std::size_t k = 0; k < confidences.size(); ++k) {
-    kept += splits[k].inside.size();
-    if (!weighted_tail_from(splits[k], brackets[k], n, confidences[k], tails[k])) return false;
-  }
-  report.tails = std::move(tails);
-  report.tail_values_kept = kept;
-  return true;
-}
-
-[[nodiscard]] inline RiskReport simulate_risk_shifted(const CorrelatedGbm& model,
-                                                      const Portfolio& pf, std::uint64_t n_paths,
-                                                      std::uint64_t seed,
-                                                      std::span<const double> confidences,
-                                                      ThreadPool* pool, const RiskOptions& opt) {
-  for (double c : confidences)
-    if (!(c > 0.0 && c < 1.0))
-      throw std::invalid_argument("simulate_risk: confidence must be in (0, 1)");
-  double sd = opt.importance_shift;
-  if (std::isnan(sd)) {
-    double top = 0.5;
-    for (double c : confidences) top = std::max(top, c);
-    sd = norm_inv(top);
-  }
-  const MeanShift single = loss_shift(model, pf, sd);
-  ShiftMixture mix({single}, {1.0});
-  if (opt.shift_mixture && !confidences.empty()) {
-    double deepest = 0.0;
-    for (double c : confidences) deepest = std::max(deepest, c);
-    mix = fit_shift_mixture(model, pf, deepest, seed, pool, opt.mixture_fit);
-  }
-  RiskReport report;
-  report.shift_components = mix.size();
-  report.mean_std_error = std::numeric_limits<double>::quiet_NaN();
-  if (wants_bounded(opt.tail_memory, n_paths) && n_paths >= kMinSampled && !confidences.empty() &&
-      weighted_tails_bounded(model, pf, mix, n_paths, seed, confidences, pool, report))
-    return report;
-
-  const auto n = static_cast<std::size_t>(n_paths);
-  const auto values = std::make_unique_for_overwrite<double[]>(n);
-  const auto weights = std::make_unique_for_overwrite<double[]>(n);
-  const std::span<double> x(values.get(), n);
-  const std::span<double> w(weights.get(), n);
-  simulate_pnl_shifted(model, pf, mix, seed, 0, n_paths, x, w, pool);
-  report.tails = weighted_tail_risks(x, w, confidences, pool);
-  report.tail_values_kept = n_paths;
-  return report;
+  return out;
 }
 
 }  // namespace detail
 
+// ---------------------------------------------------------------- sharded runs
+//
+// A run's paths (or antithetic pairs) are cut into chunks (mcr/parallel.hpp), and
+// everything simulate_risk reports is a fold over the chunks in chunk order. A
+// run can therefore be split into shards, contiguous chunk ranges simulated
+// anywhere (other threads, processes or machines): each shard returns its
+// per-chunk partial results, the merge folds them in chunk order, and the
+// report has the same bits as one process. In three steps:
+//
+//   plan_risk          what every shard shares: tail sizes, the pivot or the
+//                      brackets (read off the simulated sample blocks), and the
+//                      shift mixture. A function of the run's inputs alone, so
+//                      each process can compute it for itself.
+//   run_risk_shard     simulates a chunk range: per-chunk moments and the values
+//                      at or below the pivot, or with importance sampling the
+//                      per-chunk weight below each bracket and the values inside.
+//   merge_risk_shards  folds the shards, given in any order, into the report.
+//                      If the pivot or a bracket missed (essentially never), it
+//                      says which; widen_plan opens them up and the shards run
+//                      again.
+//
+// simulate_risk's bounded mode is these three steps with a single shard.
+
+struct ChunkRange {
+  std::uint64_t first = 0;
+  std::uint64_t last = 0;
+};
+
+struct RiskPlan {
+  std::uint64_t n_paths = 0;
+  std::uint64_t seed = 0;
+  std::vector<double> confidences;
+  bool antithetic = false;
+  bool importance_sampling = false;
+  std::uint64_t units = 0;   // what chunks cut: paths, or pairs with antithetic
+  std::uint64_t chunks = 0;  // chunk_count(units)
+  // Plain and antithetic runs.
+  std::vector<std::uint64_t> sizes;  // tail size per confidence
+  std::uint64_t m_max = 0;
+  double pivot = 0.0;  // values at or below it are kept: +inf keeps all, -inf none
+  // Importance sampling.
+  ShiftMixture mix;
+  std::vector<detail::Bracket> brackets;  // per confidence; (-inf, inf) = everything
+};
+
+// Below-bracket sums of one chunk (see detail::WeightedSplit).
+struct BelowSums {
+  double w = 0.0;
+  double wx = 0.0;
+  std::uint64_t count = 0;
+};
+
+struct RiskShard {
+  ChunkRange chunks;
+  std::vector<Moments> values;      // per chunk; empty with importance sampling
+  std::vector<Moments> pair_means;  // per chunk with antithetic pairs, else empty
+  std::vector<double> kept;         // values at or below the pivot, in chunk order
+  std::vector<std::vector<BelowSums>> below;  // importance sampling: [confidence][chunk]
+  std::vector<std::vector<detail::WeightedValue>> inside;  // [confidence], in chunk order
+};
+
+struct RiskMerge {
+  RiskReport report;                // final only if `missed` is empty
+  std::vector<std::size_t> missed;  // confidences whose pivot or bracket missed
+};
+
+// Plans a run with the arguments simulate_risk takes (opt.tail_memory is
+// ignored). With a pool, the sample blocks and any mixture fit run on it; the
+// plan is the same either way. Throws what simulate_risk throws for bad input.
+[[nodiscard]] inline RiskPlan plan_risk(const CorrelatedGbm& model, const Portfolio& pf,
+                                        std::uint64_t n_paths, std::uint64_t seed,
+                                        std::span<const double> confidences,
+                                        ThreadPool* pool = nullptr, const RiskOptions& opt = {}) {
+  detail::check_risk_options(n_paths, opt);
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  RiskPlan plan;
+  plan.n_paths = n_paths;
+  plan.seed = seed;
+  plan.confidences.assign(confidences.begin(), confidences.end());
+  plan.antithetic = opt.antithetic;
+  plan.importance_sampling = opt.importance_sampling;
+  plan.units = opt.antithetic ? n_paths / 2 : n_paths;
+  plan.chunks = chunk_count(plan.units);
+  const bool sampled = !confidences.empty() && n_paths >= detail::kMinSampled;
+
+  if (!opt.importance_sampling) {
+    for (double c : confidences) {
+      plan.sizes.push_back(tail_size(n_paths, c));
+      plan.m_max = std::max(plan.m_max, plan.sizes.back());
+    }
+    if (confidences.empty()) {
+      plan.pivot = -kInf;
+    } else if (sampled && plan.m_max <= n_paths / 4) {
+      std::vector<double> sample(static_cast<std::size_t>(detail::kMinSampled));
+      detail::for_each_sample_block(pool, [&](std::uint64_t b) {
+        const std::uint64_t first = detail::sample_start(b, n_paths);
+        const std::span<double> dst(sample.data() + b * kBatch, kBatch);
+        if (opt.antithetic)
+          simulate_pnl_antithetic(model, pf, seed, first / 2, (first + kBatch) / 2, dst);
+        else
+          simulate_pnl(model, pf, seed, first, first + kBatch, dst);
+      });
+      plan.pivot = detail::tail_pivot(sample, n_paths, plan.m_max);
+    } else {
+      plan.pivot = kInf;
+    }
+    return plan;
+  }
+
+  for (double c : confidences)
+    if (!(c > 0.0 && c < 1.0))
+      throw std::invalid_argument("simulate_risk: confidence must be in (0, 1)");
+  if (!confidences.empty() && n_paths == 0)
+    throw std::invalid_argument("simulate_risk: no paths");
+  plan.mix = detail::risk_shifts(model, pf, confidences, seed, pool, opt);
+  if (sampled) {
+    std::vector<double> sx(static_cast<std::size_t>(detail::kMinSampled));
+    std::vector<double> sw(static_cast<std::size_t>(detail::kMinSampled));
+    detail::for_each_sample_block(pool, [&](std::uint64_t b) {
+      const std::uint64_t first = detail::sample_start(b, n_paths);
+      simulate_pnl_shifted(model, pf, plan.mix, seed, first, first + kBatch,
+                           std::span<double>(sx.data() + b * kBatch, kBatch),
+                           std::span<double>(sw.data() + b * kBatch, kBatch));
+    });
+    std::vector<detail::WeightedValue> sample;
+    sample.reserve(sx.size());
+    for (std::size_t i = 0; i < sx.size(); ++i) sample.push_back({sx[i], sw[i]});
+    plan.brackets = detail::weighted_brackets(sample, n_paths, confidences);
+  } else {
+    plan.brackets.assign(confidences.size(), {-kInf, kInf});
+  }
+  return plan;
+}
+
+// Shard i of k: chunks [floor(chunks i / k), floor(chunks (i + 1) / k)). Throws
+// std::invalid_argument unless i < k <= 2^32.
+[[nodiscard]] inline ChunkRange shard_chunks(const RiskPlan& plan, std::uint64_t i,
+                                             std::uint64_t k) {
+  if (!(i < k) || k > (std::uint64_t{1} << 32))
+    throw std::invalid_argument("shard_chunks: need shard < shard count <= 2^32");
+  // floor(chunks j / k) without overflowing: chunks = q k + r.
+  const std::uint64_t q = plan.chunks / k, r = plan.chunks % k;
+  const auto at = [&](std::uint64_t j) { return q * j + r * j / k; };
+  return {at(i), at(i + 1)};
+}
+
+// Simulates chunks [range.first, range.last) of a planned run, on `pool` if
+// given (the result is the same either way). The model and portfolio must be
+// the ones the plan was made with.
+[[nodiscard]] inline RiskShard run_risk_shard(const CorrelatedGbm& model, const Portfolio& pf,
+                                              const RiskPlan& plan, ChunkRange range,
+                                              ThreadPool* pool = nullptr) {
+  if (range.first > range.last || range.last > plan.chunks)
+    throw std::invalid_argument("run_risk_shard: chunk range outside the run");
+  struct Part {
+    detail::ChunkPart moments;
+    std::vector<double> kept;
+    std::vector<detail::WeightedSplit> splits;
+  };
+  const auto count = static_cast<std::size_t>(range.last - range.first);
+  std::vector<Part> parts(count);
+  const std::size_t k_conf = plan.confidences.size();
+
+  auto body = [&](std::size_t j) {
+    const PathRange r = chunk_range(range.first + j, plan.units);
+    Part& part = parts[j];
+    if (!plan.importance_sampling) {
+      const std::uint64_t per = plan.antithetic ? 2 : 1;
+      const auto n = static_cast<std::size_t>(per * (r.last - r.first));
+      const auto scratch = std::make_unique_for_overwrite<double[]>(n);
+      const std::span<double> slice(scratch.get(), n);
+      part.moments = detail::simulate_chunk(model, pf, plan.seed, plan.antithetic, r, slice);
+      for (double v : slice)
+        if (v <= plan.pivot) part.kept.push_back(v);
+    } else {
+      const auto n = static_cast<std::size_t>(r.last - r.first);
+      const auto x = std::make_unique_for_overwrite<double[]>(n);
+      const auto w = std::make_unique_for_overwrite<double[]>(n);
+      simulate_pnl_shifted(model, pf, plan.mix, plan.seed, r.first, r.last,
+                           std::span<double>(x.get(), n), std::span<double>(w.get(), n));
+      part.splits.resize(k_conf);
+      for (std::size_t k = 0; k < k_conf; ++k)
+        detail::split_into(part.splits[k], x.get(), w.get(), n, plan.brackets[k].lo,
+                           plan.brackets[k].hi);
+    }
+  };
+  if (pool != nullptr) {
+    pool->parallel_for(count, body);
+  } else {
+    for (std::size_t j = 0; j < count; ++j) body(j);
+  }
+
+  RiskShard shard;
+  shard.chunks = range;
+  if (!plan.importance_sampling) {
+    shard.values.reserve(count);
+    for (const Part& p : parts) shard.values.push_back(p.moments.values);
+    if (plan.antithetic) {
+      shard.pair_means.reserve(count);
+      for (const Part& p : parts) shard.pair_means.push_back(p.moments.pair_means);
+    }
+    shard.kept = detail::concatenate<double>(parts, [](Part& p) -> auto& { return p.kept; });
+  } else {
+    shard.below.assign(k_conf, std::vector<BelowSums>(count));
+    shard.inside.resize(k_conf);
+    for (std::size_t k = 0; k < k_conf; ++k) {
+      for (std::size_t j = 0; j < count; ++j) {
+        const detail::WeightedSplit& s = parts[j].splits[k];
+        shard.below[k][j] = {s.below_w, s.below_wx, s.below_count};
+      }
+      shard.inside[k] = detail::concatenate<detail::WeightedValue>(
+          parts, [k](Part& p) -> auto& { return p.splits[k].inside; });
+    }
+  }
+  return shard;
+}
+
+// Folds the shards of a planned run, given in any order, into its report. The
+// shards must cover every chunk exactly once (std::invalid_argument otherwise).
+// Consumes the shards' values as it goes.
+[[nodiscard]] inline RiskMerge merge_risk_shards(const RiskPlan& plan,
+                                                 std::vector<RiskShard> shards) {
+  std::sort(shards.begin(), shards.end(), [](const RiskShard& a, const RiskShard& b) {
+    return a.chunks.first != b.chunks.first ? a.chunks.first < b.chunks.first
+                                            : a.chunks.last < b.chunks.last;  // empty first
+  });
+  const std::size_t k_conf = plan.confidences.size();
+  std::uint64_t next = 0;
+  for (const RiskShard& s : shards) {
+    const std::uint64_t count = s.chunks.last - s.chunks.first;
+    bool ok = s.chunks.first == next && s.chunks.last >= s.chunks.first;
+    if (!plan.importance_sampling) {
+      ok = ok && s.values.size() == count &&
+           s.pair_means.size() == (plan.antithetic ? count : 0) && s.below.empty();
+    } else {
+      ok = ok && s.values.empty() && s.kept.empty() && s.below.size() == k_conf &&
+           s.inside.size() == k_conf;
+      for (const auto& b : s.below) ok = ok && b.size() == count;
+    }
+    if (!ok)
+      throw std::invalid_argument(
+          "merge_risk_shards: shards must cover every chunk of the run exactly once");
+    next = s.chunks.last;
+  }
+  if (next != plan.chunks)
+    throw std::invalid_argument(
+        "merge_risk_shards: shards must cover every chunk of the run exactly once");
+
+  RiskMerge out;
+  RiskReport& report = out.report;
+  if (!plan.importance_sampling) {
+    Moments values;
+    Moments pair_means;
+    for (const RiskShard& s : shards) {
+      for (const Moments& m : s.values) values.merge(m);
+      for (const Moments& m : s.pair_means) pair_means.merge(m);
+    }
+    report.pnl = values;
+    report.mean_std_error = plan.antithetic ? pair_means.std_error() : values.std_error();
+    std::vector<double> kept = detail::concatenate<double>(
+        shards, [](RiskShard& s) -> auto& { return s.kept; });
+    report.tail_values_kept = kept.size();
+    if (k_conf == 0) return out;
+    if (kept.size() < plan.m_max) {
+      for (std::size_t k = 0; k < k_conf; ++k) out.missed.push_back(k);
+      return out;
+    }
+    for (std::size_t k = 0; k < k_conf; ++k)
+      report.tails.push_back(detail::tail_from(kept, plan.sizes[k], plan.confidences[k]));
+    return out;
+  }
+
+  report.mean_std_error = std::numeric_limits<double>::quiet_NaN();
+  report.shift_components = plan.mix.size();
+  report.tails.resize(k_conf);
+  for (std::size_t k = 0; k < k_conf; ++k) {
+    detail::WeightedSplit s;
+    for (const RiskShard& shard : shards)
+      for (const BelowSums& b : shard.below[k]) {
+        s.below_w += b.w;
+        s.below_wx += b.wx;
+        s.below_count += b.count;
+      }
+    s.inside = detail::concatenate<detail::WeightedValue>(
+        shards, [k](RiskShard& sh) -> auto& { return sh.inside[k]; });
+    report.tail_values_kept += s.inside.size();
+    if (!detail::weighted_tail_from(s, plan.brackets[k], plan.n_paths, plan.confidences[k],
+                                    report.tails[k]))
+      out.missed.push_back(k);
+  }
+  return out;
+}
+
+// Opens up what missed, for running the shards again: the pivot to +inf (keep
+// every value), or each missed confidence's bracket to everything. The next
+// merge cannot miss those.
+inline void widen_plan(RiskPlan& plan, std::span<const std::size_t> missed) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  if (missed.empty()) return;
+  if (!plan.importance_sampling) {
+    plan.pivot = kInf;
+    return;
+  }
+  for (std::size_t k : missed) {
+    if (k >= plan.brackets.size()) throw std::invalid_argument("widen_plan: no such confidence");
+    plan.brackets[k] = {-kInf, kInf};
+  }
+}
+
 // Simulates n_paths of portfolio P&L and measures them. VaR and CVaR need the
 // tail of the P&L, so a full run (opt.tail_memory) holds every value in memory
-// (8 bytes per path), left uninitialised so the workers touch its pages first,
-// in parallel; a bounded run holds only the values near or past the deepest
-// VaR, with the same result. With a pool, simulation, moments and the tail
-// filter all run in parallel. Throws std::invalid_argument for an odd n_paths
-// with antithetic pairs, or a confidence outside (0, 1).
+// (8 bytes per path, 16 with importance sampling), left uninitialised so the
+// workers touch its pages first, in parallel; a bounded run is plan_risk,
+// run_risk_shard over every chunk and merge_risk_shards, and holds only the
+// values near or past the deepest VaR, with the same result. With a pool,
+// simulation, moments and the tail filter all run in parallel. Throws
+// std::invalid_argument for an odd n_paths with antithetic pairs, or a
+// confidence outside (0, 1).
 [[nodiscard]] inline RiskReport simulate_risk(const CorrelatedGbm& model, const Portfolio& pf,
                                               std::uint64_t n_paths, std::uint64_t seed,
                                               std::span<const double> confidences,
                                               ThreadPool* pool = nullptr, RiskOptions opt = {}) {
-  if (opt.antithetic && n_paths % 2 != 0)
-    throw std::invalid_argument("simulate_risk: antithetic pairs need an even path count");
-  if (opt.antithetic && opt.importance_sampling)
-    throw std::invalid_argument("simulate_risk: antithetic and importance sampling do not combine");
-  if (opt.shift_mixture && !std::isnan(opt.importance_shift))
-    throw std::invalid_argument("simulate_risk: a shift mixture places its own shifts");
-  if (opt.importance_sampling) return detail::simulate_risk_shifted(model, pf, n_paths, seed,
-                                                                   confidences, pool, opt);
-  std::vector<std::uint64_t> sizes;
-  std::uint64_t m_max = 0;
-  for (double c : confidences) {
-    sizes.push_back(tail_size(n_paths, c));
-    m_max = std::max(m_max, sizes.back());
+  detail::check_risk_options(n_paths, opt);
+  const bool bounded =
+      opt.tail_memory == TailMemory::bounded ||
+      (opt.tail_memory == TailMemory::automatic && n_paths >= kBoundedTailFrom);
+  if (bounded) {
+    const RiskPlan plan = plan_risk(model, pf, n_paths, seed, confidences, pool, opt);
+    // Bound only where the plan sampled a pivot or brackets; otherwise a shard
+    // would keep everything, less compactly than the full run below.
+    const bool sampled = plan.importance_sampling
+                             ? !confidences.empty() && n_paths >= detail::kMinSampled
+                             : std::isfinite(plan.pivot);
+    if (sampled) {
+      std::vector<RiskShard> shards;
+      shards.push_back(run_risk_shard(model, pf, plan, {0, plan.chunks}, pool));
+      RiskMerge merged = merge_risk_shards(plan, std::move(shards));
+      if (merged.missed.empty()) return std::move(merged.report);
+      // A miss: the full run below gives the same bits.
+    }
   }
-  RiskReport report;
-  if (detail::wants_bounded(opt.tail_memory, n_paths) && n_paths >= detail::kMinSampled &&
-      !confidences.empty() && m_max <= n_paths / 4 &&
-      detail::simulate_risk_bounded(model, pf, n_paths, seed, confidences, sizes, m_max, pool,
-                                    opt.antithetic, report))
-    return report;
 
+  RiskReport report;
+  if (opt.importance_sampling) {
+    for (double c : confidences)
+      if (!(c > 0.0 && c < 1.0))
+        throw std::invalid_argument("simulate_risk: confidence must be in (0, 1)");
+    const ShiftMixture mix = detail::risk_shifts(model, pf, confidences, seed, pool, opt);
+    const auto n = static_cast<std::size_t>(n_paths);
+    const auto values = std::make_unique_for_overwrite<double[]>(n);
+    const auto weights = std::make_unique_for_overwrite<double[]>(n);
+    const std::span<double> x(values.get(), n);
+    const std::span<double> w(weights.get(), n);
+    simulate_pnl_shifted(model, pf, mix, seed, 0, n_paths, x, w, pool);
+    report.shift_components = mix.size();
+    report.mean_std_error = std::numeric_limits<double>::quiet_NaN();
+    report.tails = weighted_tail_risks(x, w, confidences, pool);
+    report.tail_values_kept = n_paths;
+    return report;
+  }
+
+  for (double c : confidences) (void)tail_size(n_paths, c);  // reject bad input first
   const auto buffer = std::make_unique_for_overwrite<double[]>(static_cast<std::size_t>(n_paths));
   const std::span<double> all(buffer.get(), static_cast<std::size_t>(n_paths));
   const std::uint64_t per = opt.antithetic ? 2 : 1;
