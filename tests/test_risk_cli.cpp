@@ -148,6 +148,11 @@ TEST_F(RiskCli, RejectsBadJobsAndUsage) {
   EXPECT_EQ(mcr_risk("shard " + job("bad_shard", "paths 1000\n") + " --shard 3/3 --out x").status,
             2);
   EXPECT_EQ(mcr_risk("frobnicate " + job("cmd", "paths 1000\n")).status, 2);
+#if !defined(MCR_RISK_HAS_CUDA)
+  // --gpu in a build without CUDA is a usage error.
+  EXPECT_EQ(mcr_risk("single " + job("gpu", "paths 1000\n") + " --gpu 0").status, 2);
+  EXPECT_EQ(mcr_risk("run " + job("gpus", "paths 1000\n") + " --shards 2 --gpu 0,1").status, 2);
+#endif
   EXPECT_EQ(mcr_risk("single " + job("late", "paths 1000\noption call 0 100 0.001 1\n")).status,
             2);
 }

@@ -1,9 +1,9 @@
 // mcr_risk: a risk run from a job file, in one process or split into shards.
 //
-//   mcr_risk single JOB [--threads T] [--memory bounded|full|automatic]
-//   mcr_risk run JOB --shards K [--jobs J] [--threads T] [--retries R]
+//   mcr_risk single JOB [--threads T] [--memory bounded|full|automatic] [--gpu D]
+//   mcr_risk run JOB --shards K [--jobs J] [--threads T] [--retries R] [--gpu LIST]
 //                    [--timeout SECONDS] [--dir DIR] [--keep] [--fail I:MODE[:TIMES]]...
-//   mcr_risk shard JOB --shard I/K --out FILE [--threads T] [--widen LIST]
+//   mcr_risk shard JOB --shard I/K --out FILE [--threads T] [--widen LIST] [--gpu D]
 //   mcr_risk merge JOB FILE... [--widen LIST]
 //
 // The job format is described in mcr/risk_io.hpp. Every form prints the same
@@ -18,6 +18,10 @@
 // a second round of `shard`. --fail makes shard I fail on its first TIMES
 // attempts (default 1), for testing: MODE is crash (exit 70, no file), hang
 // (never finish; needs --timeout), truncate or corrupt (a bad file).
+//
+// --gpu (in a build with -DMCR_CUDA=ON) simulates on CUDA device D, with the
+// same bits; the plan and the merge stay on the CPU. `run --gpu 0,1` gives
+// shard I device I mod 2, so several GPUs share a run.
 //
 // Exit status: 0 report printed, 1 failed, 2 bad usage or job, 3 merge missed.
 
@@ -47,6 +51,9 @@
 #include "mcr/risk.hpp"
 #include "mcr/risk_io.hpp"
 #include "mcr/thread_pool.hpp"
+#if defined(MCR_HAVE_CUDA)
+#include "mcr/cuda.hpp"
+#endif
 
 extern char** environ;
 
@@ -173,6 +180,16 @@ std::pair<std::uint64_t, std::uint64_t> parse_shard(const std::string& s) {
   return {std::stoull(i), std::stoull(k)};
 }
 
+// The CUDA device of --gpu, if given.
+std::optional<int> gpu_device(const Args& a) {
+  if (!a.has("gpu")) return std::nullopt;
+#if defined(MCR_HAVE_CUDA)
+  return static_cast<int>(a.number("gpu", 0));
+#else
+  throw Usage("--gpu needs a build with CUDA (cmake -DMCR_CUDA=ON)");
+#endif
+}
+
 // ------------------------------------------------------------------ single
 
 int cmd_single(const Args& a) {
@@ -184,6 +201,15 @@ int cmd_single(const Args& a) {
   else if (memory == "full") opt.tail_memory = mcr::TailMemory::full;
   else if (memory == "automatic") opt.tail_memory = mcr::TailMemory::automatic;
   else throw Usage("--memory is bounded, full or automatic");
+  if (const auto device = gpu_device(a)) {
+#if defined(MCR_HAVE_CUDA)
+    mcr::cuda::GpuOptions g;
+    g.device = *device;
+    print_report(mcr::cuda::simulate_risk(job.model(), job.portfolio(), job.paths, job.seed,
+                                          job.confidences, pool.get(), opt, g));
+    return 0;
+#endif
+  }
   print_report(mcr::simulate_risk(job.model(), job.portfolio(), job.paths, job.seed,
                                   job.confidences, pool.get(), opt));
   return 0;
@@ -195,6 +221,7 @@ int cmd_shard(const Args& a) {
   const mcr::RiskJob job = load_job(a.job_path);
   if (!a.has("shard") || !a.has("out")) throw Usage("shard needs --shard I/K and --out FILE");
   const auto [i, k] = parse_shard(a.get("shard"));
+  const auto device = gpu_device(a);
   const auto pool = make_pool(a.number("threads", hardware_threads()));
   const Run run = plan_run(job, pool.get(), parse_list(a.get("widen")));
   const std::string inject = a.get("inject");
@@ -202,8 +229,16 @@ int cmd_shard(const Args& a) {
   if (inject == "hang")
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
 
-  const mcr::RiskShard shard = mcr::run_risk_shard(run.model, run.pf, run.plan,
-                                                   mcr::shard_chunks(run.plan, i, k), pool.get());
+  const mcr::ChunkRange range = mcr::shard_chunks(run.plan, i, k);
+  mcr::RiskShard shard;
+#if defined(MCR_HAVE_CUDA)
+  if (device) {
+    mcr::cuda::GpuOptions g;
+    g.device = *device;
+    shard = mcr::cuda::run_risk_shard(run.model, run.pf, run.plan, range, g);
+  }
+#endif
+  if (!device) shard = mcr::run_risk_shard(run.model, run.pf, run.plan, range, pool.get());
   std::ostringstream bytes;
   mcr::write_shard(bytes, run.fingerprint, shard);
   std::string data = std::move(bytes).str();
@@ -284,6 +319,14 @@ std::vector<mcr::RiskShard> run_workers(const Args& a, const Run& run, const cha
       a.number("threads", std::max<std::uint64_t>(1, hardware_threads() / jobs));
   const std::uint64_t retries = a.number("retries", 2);
   const double timeout = a.has("timeout") ? std::stod(a.get("timeout")) : 0.0;
+  std::vector<std::size_t> gpus;  // --gpu LIST: shard i on device gpus[i % size]
+  if (a.has("gpu")) {
+#if !defined(MCR_HAVE_CUDA)
+    throw Usage("--gpu needs a build with CUDA (cmake -DMCR_CUDA=ON)");
+#endif
+    gpus = parse_list(a.get("gpu"));
+    if (gpus.empty()) throw Usage("--gpu needs device numbers");
+  }
 
   // --fail I:MODE[:TIMES]
   std::map<std::uint64_t, std::pair<std::string, std::uint64_t>> faults;
@@ -321,6 +364,8 @@ std::vector<mcr::RiskShard> run_workers(const Args& a, const Run& run, const cha
                                          "--out",   path_of(i),
                                          "--threads", std::to_string(threads)};
       if (!widen.empty()) argv_s.insert(argv_s.end(), {"--widen", join(widen)});
+      if (!gpus.empty())
+        argv_s.insert(argv_s.end(), {"--gpu", std::to_string(gpus[i % gpus.size()])});
       if (const auto f = faults.find(i); f != faults.end() && attempts[i] < f->second.second)
         argv_s.insert(argv_s.end(), {"--inject", f->second.first});
       std::vector<char*> argv_c;
@@ -442,9 +487,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "mcr_risk: %s\n"
                  "usage: mcr_risk single JOB [--threads T] [--memory bounded|full|automatic]\n"
+                 "                           [--gpu D]\n"
                  "       mcr_risk run JOB --shards K [--jobs J] [--threads T] [--retries R]\n"
                  "                        [--timeout S] [--dir DIR] [--keep] [--fail I:MODE[:N]]\n"
+                 "                        [--gpu LIST]\n"
                  "       mcr_risk shard JOB --shard I/K --out FILE [--threads T] [--widen LIST]\n"
+                 "                      [--gpu D]\n"
                  "       mcr_risk merge JOB FILE... [--widen LIST]\n",
                  e.what());
     return 2;
