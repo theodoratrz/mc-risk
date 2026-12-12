@@ -78,6 +78,8 @@ TEST_F(RiskCli, ShardedRunsPrintTheSingleProcessReport) {
       {"antithetic", "paths 300002\nantithetic 1\n"},
       {"importance", "paths 300001\nimportance_sampling 1\n"},
       {"mixture", "paths 200000\nimportance_sampling 1\nshift_mixture 1\n"},
+      {"options", "paths 200000\nimportance_sampling 1\nshift_mixture 1\nrate 0.03\n"
+                  "option call 0 100 0.25 -40\noption put 0 100 0.25 -50\n"},
   };
   for (const auto& [name, extra] : kinds) {
     const std::string j = job(name, extra);
@@ -146,4 +148,6 @@ TEST_F(RiskCli, RejectsBadJobsAndUsage) {
   EXPECT_EQ(mcr_risk("shard " + job("bad_shard", "paths 1000\n") + " --shard 3/3 --out x").status,
             2);
   EXPECT_EQ(mcr_risk("frobnicate " + job("cmd", "paths 1000\n")).status, 2);
+  EXPECT_EQ(mcr_risk("single " + job("late", "paths 1000\noption call 0 100 0.001 1\n")).status,
+            2);
 }

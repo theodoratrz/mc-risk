@@ -157,7 +157,7 @@ Run plan_run(const mcr::RiskJob& job, mcr::ThreadPool* pool,
              const std::vector<std::size_t>& widen) {
   Run run{job, job.model(), job.portfolio(), {}, 0};
   run.plan = mcr::plan_risk(run.model, run.pf, job.paths, job.seed, job.confidences, pool,
-                            job.options());
+                            job.risk_options());
   mcr::widen_plan(run.plan, widen);
   run.fingerprint = mcr::risk_fingerprint(job, run.plan);
   return run;
@@ -178,7 +178,7 @@ std::pair<std::uint64_t, std::uint64_t> parse_shard(const std::string& s) {
 int cmd_single(const Args& a) {
   const mcr::RiskJob job = load_job(a.job_path);
   const auto pool = make_pool(a.number("threads", hardware_threads()));
-  mcr::RiskOptions opt = job.options();
+  mcr::RiskOptions opt = job.risk_options();
   const std::string memory = a.get("memory", "bounded");
   if (memory == "bounded") opt.tail_memory = mcr::TailMemory::bounded;
   else if (memory == "full") opt.tail_memory = mcr::TailMemory::full;

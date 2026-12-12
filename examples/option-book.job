@@ -1,0 +1,17 @@
+# A short straddle on one stock over 10 days: 100 three-month calls and 130
+# three-month puts written at the money. It loses whichever way the stock
+# moves; at 99.9% the loss tail is about 46% falls and 54% rises, so the shift
+# mixture places one shift on each side. Exact values (risk_analytic.hpp):
+# VaR 99% 599.41, 99.9% 985.74; these 1M paths give 599.57 and 985.32.
+# Format: see include/mcr/risk_io.hpp.
+asset 100 0.08 0.3
+horizon 0.03968253968253968
+positions 0
+option call 0 100 0.25 -100
+option put 0 100 0.25 -130
+rate 0.03
+paths 1000000
+seed 42
+confidences 0.99 0.999
+importance_sampling 1
+shift_mixture 1

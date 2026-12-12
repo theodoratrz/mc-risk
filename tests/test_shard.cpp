@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -61,11 +62,18 @@ std::vector<Case> cases(std::uint64_t paths) {
   v.push_back({"importance", three_asset_job(paths)});
   v.back().job.importance_sampling = true;
   v.push_back({"mixture", short_basket_job(paths)});
+  v.push_back({"options", three_asset_job(paths)});
+  v.back().job.options = {{0, mcr::OptionKind::call, 100.0, 0.25, -40.0},
+                          {0, mcr::OptionKind::put, 100.0, 0.25, -50.0},
+                          {1, mcr::OptionKind::put, 40.0, 10.0 / 252.0, 30.0}};
+  v.back().job.rate = 0.03;
+  v.back().job.importance_sampling = true;
+  v.back().job.shift_mixture = true;
   return v;
 }
 
 mcr::RiskReport one_process(const mcr::RiskJob& job) {
-  mcr::RiskOptions opt = job.options();
+  mcr::RiskOptions opt = job.risk_options();
   opt.tail_memory = mcr::TailMemory::full;
   return mcr::simulate_risk(job.model(), job.portfolio(), job.paths, job.seed, job.confidences,
                             nullptr, opt);
@@ -101,7 +109,7 @@ mcr::RiskMerge sharded(const mcr::RiskJob& job, const mcr::RiskPlan& plan, std::
 
 mcr::RiskPlan plan_for(const mcr::RiskJob& job, mcr::ThreadPool* pool = nullptr) {
   return mcr::plan_risk(job.model(), job.portfolio(), job.paths, job.seed, job.confidences, pool,
-                        job.options());
+                        job.risk_options());
 }
 
 }  // namespace
@@ -324,6 +332,13 @@ TEST(ShardFiles, FingerprintFollowsTheJobAndThePlan) {
   other = job;
   other.positions[1] = -25.000000000000004;
   EXPECT_NE(mcr::risk_fingerprint(other, plan_for(other)), fp);
+  other = job;
+  other.rate = 0.01;
+  EXPECT_NE(mcr::risk_fingerprint(other, plan), fp);
+  other.options = {{2, mcr::OptionKind::call, 250.0, 1.0, 1.0}};
+  const std::uint64_t with_call = mcr::risk_fingerprint(other, plan);
+  other.options[0].kind = mcr::OptionKind::put;
+  EXPECT_NE(mcr::risk_fingerprint(other, plan), with_call);
   mcr::widen_plan(plan, std::vector<std::size_t>{0});
   EXPECT_NE(mcr::risk_fingerprint(job, plan), fp);
 }
@@ -332,9 +347,19 @@ TEST(Jobs, WriteAndReadBackExactly) {
   for (const Case& c : cases(123'457)) {
     mcr::RiskJob job = c.job;
     job.horizon = 0.1 + 0.2;  // a value with no short decimal form
+    for (auto& opt : job.options) opt.expiry = std::max(opt.expiry, job.horizon);
     std::stringstream text;
     mcr::write_job(text, job);
     const mcr::RiskJob back = mcr::read_job(text);
+    ASSERT_EQ(back.options.size(), job.options.size()) << c.name;
+    for (std::size_t i = 0; i < job.options.size(); ++i) {
+      EXPECT_EQ(back.options[i].asset, job.options[i].asset);
+      EXPECT_EQ(back.options[i].kind, job.options[i].kind);
+      EXPECT_EQ(back.options[i].strike, job.options[i].strike);
+      EXPECT_EQ(back.options[i].expiry, job.options[i].expiry);
+      EXPECT_EQ(back.options[i].quantity, job.options[i].quantity);
+    }
+    EXPECT_EQ(back.rate, job.rate);
     EXPECT_EQ(mcr::risk_fingerprint(back, plan_for(back)),
               mcr::risk_fingerprint(job, plan_for(job)))
         << c.name;
@@ -356,6 +381,8 @@ TEST(Jobs, ReadsCommentsHexFloatsAndDefaults) {
   EXPECT_TRUE(job.confidences.empty());
   EXPECT_TRUE(job.correlation.empty());
   EXPECT_TRUE(std::isnan(job.importance_shift));
+  EXPECT_TRUE(job.options.empty());
+  EXPECT_EQ(job.rate, 0.0);
   EXPECT_EQ(job.model().size(), 1u);
 }
 
@@ -370,10 +397,19 @@ TEST(Jobs, RejectsMalformedJobs) {
            base + "antithetic yes\n",
            base + "confidences 0.99 x\n",
            base + "volatility 0.2\n",
+           base + "option straddle 0 100 1 1\n",
+           base + "option call 0 100 1\n",
+           base + "option call -1 100 1 1\n",
+           base + "option put 0 100 1 x\n",
+           base + "rate\n",
        }) {
     std::istringstream in(bad);
     EXPECT_THROW((void)mcr::read_job(in), std::invalid_argument) << bad;
   }
   std::istringstream rows(base + "correlation 1 0\n");
   EXPECT_THROW((void)mcr::read_job(rows).model(), std::invalid_argument);
+  // An option on a missing asset reads, and is refused when the run starts.
+  std::istringstream missing(base + "option call 3 100 1 1\n");
+  const mcr::RiskJob job = mcr::read_job(missing);
+  EXPECT_THROW((void)plan_for(job), std::invalid_argument);
 }

@@ -49,6 +49,9 @@ static_assert(std::endian::native == std::endian::little,
 //   correlation 1 0.5            one row per line, one line per asset
 //   horizon 0.0396825            years
 //   positions 10 -25             units per asset
+//   option put 0 95 0.25 -100    call or put, asset (from 0), strike, expiry in
+//                                years, contracts; one line per option
+//   rate 0.03                    for revaluing options; default 0
 //   paths 100000000
 //   seed 42
 //   confidences 0.99 0.999
@@ -64,6 +67,8 @@ struct RiskJob {
   std::vector<std::vector<double>> correlation;  // empty = identity
   double horizon = 0.0;
   std::vector<double> positions;
+  std::vector<EuropeanOption> options;
+  double rate = 0.0;
   std::uint64_t paths = 0;
   std::uint64_t seed = 0;
   std::vector<double> confidences;
@@ -86,8 +91,8 @@ struct RiskJob {
     }
     return CorrelatedGbm(assets, rho, horizon);
   }
-  [[nodiscard]] Portfolio portfolio() const { return Portfolio{positions}; }
-  [[nodiscard]] RiskOptions options() const {
+  [[nodiscard]] Portfolio portfolio() const { return Portfolio{positions, options, rate}; }
+  [[nodiscard]] RiskOptions risk_options() const {
     RiskOptions opt;
     opt.antithetic = antithetic;
     opt.importance_sampling = importance_sampling;
@@ -168,6 +173,16 @@ namespace detail {
     } else if (key == "positions") {
       job.positions = numbers();
       have_positions = true;
+    } else if (key == "option") {
+      if (args.size() != 5 || (args[0] != "call" && args[0] != "put"))
+        throw std::invalid_argument(
+            "read_job: 'option' takes call or put, asset, strike, expiry, contracts");
+      job.options.push_back({static_cast<std::size_t>(detail::parse_count(args[1], key)),
+                             args[0] == "call" ? OptionKind::call : OptionKind::put,
+                             detail::parse_double(args[2], key), detail::parse_double(args[3], key),
+                             detail::parse_double(args[4], key)});
+    } else if (key == "rate") {
+      job.rate = detail::parse_double(one(), key);
     } else if (key == "paths") {
       job.paths = detail::parse_count(one(), key);
       have_paths = true;
@@ -204,7 +219,11 @@ inline void write_job(std::ostream& out, const RiskJob& job) {
   }
   out << "horizon " << exact(job.horizon) << "\npositions";
   for (double q : job.positions) out << ' ' << exact(q);
-  out << "\npaths " << job.paths << "\nseed " << job.seed << "\nconfidences";
+  for (const EuropeanOption& o : job.options)
+    out << "\noption " << (o.kind == OptionKind::call ? "call " : "put ") << o.asset << ' '
+        << exact(o.strike) << ' ' << exact(o.expiry) << ' ' << exact(o.quantity);
+  out << "\nrate " << exact(job.rate) << "\npaths " << job.paths << "\nseed " << job.seed
+      << "\nconfidences";
   for (double c : job.confidences) out << ' ' << exact(c);
   out << "\nantithetic " << job.antithetic << "\nimportance_sampling "
       << job.importance_sampling << "\nshift_mixture " << job.shift_mixture
@@ -258,6 +277,15 @@ inline constexpr std::uint32_t kShardFormatVersion = 1;
   for (const auto& row : job.correlation) h.f64s(row);
   h.f64(job.horizon);
   h.f64s(job.positions);
+  h.u64(job.options.size());
+  for (const EuropeanOption& o : job.options) {
+    h.u64(o.asset);
+    h.u64(o.kind == OptionKind::call ? 0 : 1);
+    h.f64(o.strike);
+    h.f64(o.expiry);
+    h.f64(o.quantity);
+  }
+  h.f64(job.rate);
   h.u64(job.paths);
   h.u64(job.seed);
   h.f64s(job.confidences);
