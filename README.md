@@ -12,7 +12,9 @@ whether to use FMA.
   antithetic sampling and a control variate: together 2.6x to 265x less compute
   for the same accuracy, depending on the option.
 - **Measures portfolio risk**: correlated multi-asset GBM, P&L of a long/short
-  book, VaR and CVaR, checked against exact lognormal closed forms.
+  book, VaR and CVaR, checked against exact lognormal closed forms. Large runs
+  keep only the values near the tail: 100M paths in 27 MB instead of 775 MB,
+  with the same bits.
 - **Runs fast**: batched, vectorised kernels with its own `log`/`exp`/`sincos`,
   4.3x to 7.3x the single-thread speed of the first version; about 700M
   option paths/s and 100M ten-asset risk paths/s on 10 cores.
@@ -129,6 +131,17 @@ The same seed gives the same bits with any pool size or none.
   deepest requested quantile, keeps the values at or below it (in parallel,
   chunk by chunk) and selects over those, about 1.4% of the sample at 99%. Same
   bits as a full selection; if the pivot ever falls short it does the full one.
+- **Bounded tail memory** (`RiskOptions::tail_memory`): `simulate_risk` need not
+  keep the P&L at all. The sample `tail_risks` reads its pivot from is 1024
+  blocks of 64 consecutive paths, so a bounded run simulates those blocks first,
+  takes the pivot, then streams the paths chunk by chunk: moments as before, and
+  only the values at or below the pivot kept. Those include the m worst values,
+  which are all VaR and CVaR depend on, so the bits are the same as a run that
+  keeps everything. Importance sampling does the same with its brackets: each
+  chunk sums the weight below each bracket and keeps the values inside, merged
+  in chunk order exactly as the full pass does. If the pivot or a bracket
+  misses, the run starts again in full. The default (`automatic`) bounds runs
+  of 4M paths and more, where the extra 65536 sample paths cost under 2%.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
   covariance, single-asset VaR/CVaR for long and short positions, and the
   inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
@@ -399,11 +412,37 @@ a third of them (a cap of 64 measured 49x at 99.9%, at about three times the
 cost per path). On long books one shift already fits, and the mixture only
 adds its cost. So it is an option, not the default.
 
+### Tail memory
+
+Peak resident memory and wall time of one `simulate_risk` call
+(`bench/tail_memory.cpp`), 10-asset book, VaR and CVaR at 99% and 99.9%,
+10 threads, best of 3. VaR and CVaR are the same bits in both modes.
+
+| Run | Paths | Full: peak, time | Bounded: peak, time | Values kept |
+|---|---|---|---|---|
+| plain | 10M | 80 MB, 98 ms | 5.5 MB, 92 ms | 132k (1.3%) |
+| antithetic | 10M | 80 MB, 67 ms | 7.4 MB, 64 ms | 138k (1.4%) |
+| importance sampling | 10M | 175 MB, 141 ms | 25 MB, 140 ms | 504k (5.0%) |
+| plain | 100M | 775 MB, 0.99 s | 27 MB, 0.93 s | 1.31M (1.3%) |
+| antithetic | 100M | 775 MB, 0.67 s | 29 MB, 0.64 s | 1.33M (1.3%) |
+| importance sampling | 100M | 1.70 GB, 1.51 s | 180 MB, 1.39 s | 4.92M (4.9%) |
+| plain | 1B | 8 GB (not run) | 233 MB, 9.6 s | 13.5M (1.3%) |
+| importance sampling | 1B | 16 GB (not run) | 1.35 GB, 14.8 s | 50.0M (5.0%) |
+
+Bounded runs measured as fast or slightly faster: the 65536 extra sample paths
+cost less than paging in the full buffer does. What is kept is still a fixed fraction of the
+paths: the deepest tail plus a margin (1.25x the tail plus 64 sample values),
+so about 1.3% at 99%. Importance sampling keeps more, because the shift
+crowds paths around VaR, which is where its brackets are. A run's memory is
+therefore about 30x smaller (10x with importance sampling), not independent of
+the path count; past a few billion paths, shards (roadmap step 6) are the
+answer.
+
 Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
 `baseline` is an earlier run of its first three rows, within 5%),
 `step2-threads`, `step3-simd`, `step4-variance-reduction`,
-`step4-risk-antithetic`, `step4-risk-importance` and
-`step4-risk-shift-mixture`.
+`step4-risk-antithetic`, `step4-risk-importance`,
+`step4-risk-shift-mixture` and `step5-tail-memory`.
 
 ## Build and test
 
@@ -413,6 +452,7 @@ cmake --build build
 ./build/mcr_tests
 ./build/mcr_cli                 # prices an ATM call/put, prints MC vs Black-Scholes
 ./build/mcr_bench
+./build/mcr_tail_memory bounded plain 100000000   # peak memory of one risk run
 # sanitizers
 cmake -S . -B build-asan -G Ninja -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
 cmake -S . -B build-tsan -G Ninja -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
@@ -493,6 +533,11 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   loss surface; the defensive component bounds weights by 10; a 4-asset short
   basket matches a 16M-path plain run; over 100 runs the mixture's VaR spread
   is >4x smaller than the single shift's; bit-identical across thread counts
+- Bounded tail memory gives the same report bits as a full run (moments, mean
+  SE, VaR, CVaR) for plain, antithetic, importance-sampled and mixture runs,
+  with and without a pool; it keeps 5-8% of the values for a 5% tail; it falls
+  back to keeping everything below 65536 paths, for a tail over a quarter of
+  the values and with no confidences; `automatic` bounds from 4M paths on
 - Golden values: price, P&L moments, VaR and CVaR bits (plain,
   importance-sampled at 99.9%, and a shift mixture on a short basket) recorded
   on ARM64 for both FMA settings,
@@ -502,8 +547,10 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
 
 ## Known limitations
 
-- VaR/CVaR keeps every P&L sample in memory (8 bytes per path): 16 MB for 2M
-  paths, 8 GB for 1e9. A two-pass or streaming quantile would remove that.
+- Bounded tail memory still grows with the path count, as a fraction of it
+  (about 1.3% of the values at 99%, 5% with importance sampling): 233 MB for
+  1e9 plain paths. Below 4M paths runs keep everything by default (8 bytes per
+  path, 16 with importance sampling).
 - The pool wakes every worker for every `parallel_for`, however few tasks there
   are; idle workers show up as condition-variable waits in profiles.
 - The multi-asset model computes a sine it throws away when the asset count is
@@ -511,8 +558,8 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   (fixed trip counts vectorise better; it is under 0.4% of a 16384-path chunk).
 - `simulate_pnl` allocates one SoA price buffer per call (per chunk, with a
   pool); it does not show in profiles.
-- Importance sampling keeps a weight per path as well (16 bytes per path), and
-  sorts its 65k-value bracketing sample on one thread (about 3 ms).
+- Importance sampling sorts its 65k-value bracketing sample on one thread
+  (about 3 ms).
 - A shift mixture has at most 16 shifted components, and every path evaluates
   all of them: books with many equally likely loss directions (a large short
   basket) get little from it. Shifts change only the mean, not the covariance,
@@ -526,8 +573,8 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
    measured and dropped: allocation does not show in profiles)
 4. Variance reduction (antithetic, control variates, importance sampling with a
    single shift or a fitted mixture) with measured gains: done
-5. Memory-bounded VaR/CVaR: a two-pass, histogram-bracketed tail so memory grows
-   with the tail rather than the path count, still exact and bit-identical
+5. Memory-bounded VaR/CVaR: done (a pivot or brackets from simulated sample
+   blocks, then one streaming pass that keeps only the tail; same bits)
 6. Shard runner: chunk ranges as independent shards (processes or machines)
    returning moments and tail candidates, merged in chunk order, with retry;
    the same bits as one process

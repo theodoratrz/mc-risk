@@ -82,4 +82,7 @@ if(MCR_BUILD_BENCH)
 
   add_executable(mcr_bench bench/bench_main.cpp)
   target_link_libraries(mcr_bench PRIVATE mcr benchmark::benchmark benchmark::benchmark_main)
+
+  add_executable(mcr_tail_memory bench/tail_memory.cpp)
+  target_link_libraries(mcr_tail_memory PRIVATE mcr mcr_options)
 endif()
