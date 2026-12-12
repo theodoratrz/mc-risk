@@ -24,14 +24,17 @@ struct Golden {
   double pnl_mean, pnl_variance;        // simulate_risk moments
   double var99, cvar99;                 // simulate_risk tail at 99%
   double is_var999, is_cvar999;         // importance-sampled tail at 99.9%
+  double mix_var999, mix_cvar999;       // shift mixture on a short basket at 99.9%
 };
 
 constexpr Golden kFused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238bcp+1,
                            0x1.912d2d2f1d19fp+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7,
-                           0x1.7db067748ea8p+7,   0x1.a68e6ec6c38cap+7};
+                           0x1.7db067748ea8p+7,   0x1.a68e6ec6c38cap+7,
+                           0x1.31b59e99803d8p+9,  0x1.6b7af8d850a3dp+9};
 constexpr Golden kUnfused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238b9p+1,
                              0x1.912d2d2f1d19ep+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7,
-                             0x1.7db067748ea7fp+7,  0x1.a68e6ec6c38ccp+7};
+                             0x1.7db067748ea7fp+7,  0x1.a68e6ec6c38ccp+7,
+                             0x1.31b59e99803d1p+9,  0x1.6b7af8d850a4p+9};
 
 void expect_bits(double got, double want, const char* what) {
   EXPECT_EQ(std::memcmp(&got, &want, sizeof got), 0)
@@ -70,4 +73,16 @@ TEST(Golden, ResultBitsMatchTheRecordedOnes) {
                                        deep, nullptr, is);
   expect_bits(tail.tails[0].var, want.is_var999, "importance-sampled VaR 99.9%");
   expect_bits(tail.tails[0].cvar, want.is_cvar999, "importance-sampled CVaR 99.9%");
+
+  // Shift mixture (pilot, design points, cross-entropy, balance-heuristic
+  // weights) on a short basket over a year: the defensive component and one
+  // per asset.
+  const mcr::CorrelatedGbm basket({{100.0, 0.05, 0.6}, {90.0, 0.04, 0.6}, {110.0, 0.05, 0.55}},
+                                  mcr::Matrix::identity(3), 1.0);
+  is.shift_mixture = true;
+  const auto mixed = mcr::simulate_risk(basket, mcr::Portfolio{{-1.0, -1.1, -0.9}}, 300'000, 2024,
+                                        deep, nullptr, is);
+  EXPECT_EQ(mixed.shift_components, 4u);
+  expect_bits(mixed.tails[0].var, want.mix_var999, "shift-mixture VaR 99.9%");
+  expect_bits(mixed.tails[0].cvar, want.mix_cvar999, "shift-mixture CVaR 99.9%");
 }

@@ -408,3 +408,254 @@ TEST(ImportanceSampling, LeavesTheMomentsEmptyAndRejectsAntithetic) {
   EXPECT_THROW((void)mcr::simulate_risk(model, pf, 1000, 1, conf, nullptr, opt),
                std::invalid_argument);
 }
+
+// ---------------------------------------------------------------- shift mixture
+
+namespace {
+
+mcr::Matrix equicorrelation(std::size_t n, double r) {
+  mcr::Matrix m(n, n);
+  for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t j = 0; j < n; ++j) m(i, j) = i == j ? 1.0 : r;
+  return m;
+}
+
+// Short four uncorrelated high-vol assets for a year: losses come from any one
+// of them jumping, so the loss region has four nearest points.
+Book short_basket() {
+  return {mcr::CorrelatedGbm(std::vector<mcr::Asset>(4, {100.0, 0.05, 0.6}),
+                             equicorrelation(4, 0.0), 1.0),
+          mcr::Portfolio{{-1.0, -1.0, -1.0, -1.0}}};
+}
+
+}  // namespace
+
+TEST(ShiftMixture, NormalisesWeightsPicksByCumulativeProbabilityAndValidates) {
+  const auto model = four_assets();
+  const double t1[] = {1.0, 0.0, 0.0, 0.0}, t2[] = {0.0, -1.0, 0.0, 0.5};
+  const mcr::ShiftMixture mix({mcr::MeanShift(model, t1), mcr::MeanShift(model, t2)}, {1.0, 3.0});
+  EXPECT_DOUBLE_EQ(mix.probabilities()[0], 0.25);
+  EXPECT_DOUBLE_EQ(mix.probabilities()[1], 0.75);
+  EXPECT_EQ(mix.pick(0.0), 0u);
+  EXPECT_EQ(mix.pick(0.2499), 0u);
+  EXPECT_EQ(mix.pick(0.25), 1u);
+  EXPECT_EQ(mix.pick(std::nextafter(1.0, 0.0)), 1u);
+
+  const mcr::MeanShift one(model, t1);
+  EXPECT_THROW(mcr::ShiftMixture({}, {}), std::invalid_argument);
+  EXPECT_THROW(mcr::ShiftMixture({one, one}, {1.0}), std::invalid_argument);
+  EXPECT_THROW(mcr::ShiftMixture({one, one}, {1.0, 0.0}), std::invalid_argument);
+  EXPECT_THROW(mcr::ShiftMixture({one}, {std::nan("")}), std::invalid_argument);
+  EXPECT_THROW(mcr::ShiftMixture(std::vector<mcr::MeanShift>(65, one), std::vector<double>(65, 1.0)),
+               std::invalid_argument);
+  const mcr::CorrelatedGbm two({{100.0, 0.0, 0.2}, {100.0, 0.0, 0.2}}, mcr::Matrix::identity(2), 1.0);
+  const double t3[] = {1.0, 1.0};
+  EXPECT_THROW(mcr::ShiftMixture({one, mcr::MeanShift(two, t3)}, {1.0, 1.0}), std::invalid_argument);
+}
+
+TEST(ShiftMixture, OneComponentIsTheSingleShift) {
+  const auto model = four_assets();
+  const mcr::Portfolio pf{{1.0, -2.0, 3.0, 0.5}};
+  const auto ms = mcr::loss_shift(model, pf, 2.5);
+  constexpr std::uint64_t kN = 2000;
+  std::vector<double> a(kN), wa(kN), b(kN), wb(kN);
+  mcr::simulate_pnl_shifted(model, pf, ms, 3, 5, 5 + kN, a, wa);
+  mcr::simulate_pnl_shifted(model, pf, mcr::ShiftMixture({ms}, {7.0}), 3, 5, 5 + kN, b, wb);
+  for (std::uint64_t i = 0; i < kN; ++i) {
+    ASSERT_TRUE(same_bits(a[i], b[i])) << i;
+    ASSERT_TRUE(same_bits(wa[i], wb[i])) << i;
+  }
+}
+
+TEST(ShiftMixture, PathsAndWeightsMatchTheBalanceHeuristic) {
+  // Each path is the one-path reference for z + theta_c for some component c,
+  // with weight 1 / sum_k p_k exp(theta_k . z' - |theta_k|^2 / 2); components
+  // are drawn in proportion to their probabilities.
+  const auto model = four_assets();
+  const mcr::Portfolio pf{{1.0, -2.0, 3.0, 0.5}};
+  const std::vector<std::vector<double>> thetas = {
+      {-2.0, 0.5, 0.0, 0.0}, {0.0, 0.0, 2.5, -1.0}, {1.0, 1.0, 1.0, 1.0}};
+  const std::vector<double> probs = {0.5, 0.3, 0.2};
+  std::vector<mcr::MeanShift> comps;
+  for (const auto& t : thetas) comps.emplace_back(model, t);
+  const mcr::ShiftMixture mix(comps, probs);
+  constexpr std::uint64_t kN = 3000;
+  std::vector<double> pnl(kN), weight(kN);
+  mcr::simulate_pnl_shifted(model, pf, mix, 17, 0, kN, pnl, weight);
+  const auto& l = model.cholesky_factor();
+  std::size_t counts[3] = {};
+  for (std::uint64_t p = 0; p < kN; ++p) {
+    mcr::PhiloxRng rng(17, p);
+    double z[4];
+    for (double& v : z) v = rng.normal();
+    std::size_t matched = 3;
+    double expected_weight = 0.0;
+    for (std::size_t c = 0; c < 3 && matched == 3; ++c) {
+      double zc[4], expected = 0.0;
+      for (std::size_t k = 0; k < 4; ++k) zc[k] = z[k] + thetas[c][k];
+      for (std::size_t k = 0; k < 4; ++k) {
+        double w = 0.0;
+        for (std::size_t i = 0; i <= k; ++i) w += l(k, i) * zc[i];
+        const mcr::Asset& a = model.assets()[k];
+        expected += pf.quantity[k] * (a.spot * std::exp(mcr::gbm_drift_term(a.drift, a.vol, model.horizon()) +
+                                                         mcr::gbm_vol_term(a.vol, model.horizon()) * w) -
+                                      a.spot);
+      }
+      if (std::abs(pnl[p] - expected) > 1e-9 * 500.0) continue;
+      matched = c;
+      double density = 0.0;
+      for (std::size_t k = 0; k < 3; ++k) {
+        double dot = 0.0, half = 0.0;
+        for (std::size_t i = 0; i < 4; ++i) {
+          dot += thetas[k][i] * zc[i];
+          half += 0.5 * thetas[k][i] * thetas[k][i];
+        }
+        density += probs[k] * std::exp(dot - half);
+      }
+      expected_weight = 1.0 / density;
+    }
+    ASSERT_LT(matched, 3u) << p;
+    ++counts[matched];
+    ASSERT_NEAR(weight[p], expected_weight, 1e-11 * expected_weight) << p;
+  }
+  for (std::size_t c = 0; c < 3; ++c) {
+    const double expect = probs[c] * kN;
+    EXPECT_NEAR(static_cast<double>(counts[c]), expect, 5.0 * std::sqrt(expect)) << c;
+  }
+}
+
+TEST(ShiftMixture, WeightedAveragesAreUnbiased) {
+  const auto book = short_basket();
+  const auto mix = mcr::fit_shift_mixture(book.model, book.pf, 0.999, 1);
+  ASSERT_GT(mix.size(), 1u);
+  constexpr std::uint64_t kN = 1'000'000;
+  std::vector<double> pnl(kN), weight(kN);
+  mcr::simulate_pnl_shifted(book.model, book.pf, mix, 12, 0, kN, pnl, weight);
+  mcr::Moments w, wx;
+  for (std::uint64_t i = 0; i < kN; ++i) {
+    w.add(weight[i]);
+    wx.add(weight[i] * pnl[i]);
+  }
+  EXPECT_NEAR(w.mean(), 1.0, 4.0 * w.std_error());
+  EXPECT_NEAR(wx.mean(), mcr::analytic::pnl_mean(book.model.assets(), book.pf, book.model.horizon()),
+              4.0 * wx.std_error());
+}
+
+TEST(DesignPoints, OneAssetHasTheExactQuantileAsItsOnlyPoint) {
+  // At the exact VaR as the level, the nearest loss is z = -+Phi^-1(alpha).
+  const mcr::Asset a{100.0, 0.08, 0.30};
+  const double h = 10.0 / 252.0;
+  const mcr::CorrelatedGbm model({a}, mcr::Matrix::identity(1), h);
+  for (double q : {100.0, -100.0}) {
+    const double level = mcr::analytic::single_asset_tail_risk(a, q, h, 0.999).var;
+    const auto points = mcr::loss_design_points(model, mcr::Portfolio{{q}}, level);
+    ASSERT_EQ(points.size(), 1u) << q;
+    EXPECT_NEAR(points[0][0], (q > 0 ? -1.0 : 1.0) * mcr::norm_inv(0.999), 1e-9) << q;
+  }
+  EXPECT_TRUE(mcr::loss_design_points(model, mcr::Portfolio{{1.0}}, 0.0).empty());
+  EXPECT_TRUE(mcr::loss_design_points(model, mcr::Portfolio{{1.0}}, 1e6).empty());  // beyond 12 sd
+}
+
+TEST(DesignPoints, ShortBasketHasOnePointPerAssetOnTheSurface) {
+  const auto book = short_basket();
+  const double level = 700.0;
+  const auto points = mcr::loss_design_points(book.model, book.pf, level);
+  ASSERT_GE(points.size(), 4u);
+  const mcr::detail::PnlSurface g(book.model, book.pf);
+  std::vector<double> grad(4);
+  // The four nearest are the four assets' own jumps, mirror images of each
+  // other (equal distance, each along one axis mostly).
+  std::vector<bool> seen(4, false);
+  double beta0 = 0.0;
+  for (double v : points[0]) beta0 += v * v;
+  for (std::size_t p = 0; p < 4; ++p) {
+    double beta = 0.0;
+    std::size_t axis = 0;
+    for (std::size_t k = 0; k < 4; ++k) {
+      beta += points[p][k] * points[p][k];
+      if (std::abs(points[p][k]) > std::abs(points[p][axis])) axis = k;
+    }
+    EXPECT_NEAR(beta, beta0, 1e-9 * beta0) << p;
+    EXPECT_GT(points[p][axis], 0.8 * std::sqrt(beta)) << p;
+    EXPECT_FALSE(seen[axis]) << p;
+    seen[axis] = true;
+    EXPECT_NEAR(g(points[p], grad), -level, 1e-9 * level) << p;
+  }
+}
+
+TEST(ShiftMixture, ShortBasketMatchesALargePlainRun) {
+  // Tolerances are about 5 combined standard deviations, measured.
+  const auto book = short_basket();
+  const double conf[] = {0.99, 0.999};
+  mcr::ThreadPool pool(4);
+  const auto plain = mcr::simulate_risk(book.model, book.pf, 16'000'000, 1, conf, &pool);
+  mcr::RiskOptions opt;
+  opt.importance_sampling = true;
+  opt.shift_mixture = true;
+  const auto mix = mcr::simulate_risk(book.model, book.pf, 2'000'000, 2, conf, &pool, opt);
+  EXPECT_GE(mix.shift_components, 5u);
+  const double tol_var[] = {2.5, 5.0}, tol_cvar[] = {3.5, 7.5};
+  for (std::size_t k = 0; k < 2; ++k) {
+    EXPECT_NEAR(mix.tails[k].var, plain.tails[k].var, tol_var[k]) << conf[k];
+    EXPECT_NEAR(mix.tails[k].cvar, plain.tails[k].cvar, tol_cvar[k]) << conf[k];
+  }
+}
+
+TEST(ShiftMixture, BeatsTheSingleShiftWhenLossesComeFromSeveralDirections) {
+  // 100 runs of 20000 paths at 99.9%. Measured: single shift 4x less VaR
+  // variance than plain, mixture about 200x.
+  const auto book = short_basket();
+  const double conf[] = {0.999};
+  constexpr int kRuns = 100;
+  Spread var[2];
+  for (int mixed = 0; mixed < 2; ++mixed)
+    for (int k = 0; k < kRuns; ++k) {
+      mcr::RiskOptions opt;
+      opt.importance_sampling = true;
+      opt.shift_mixture = mixed == 1;
+      const auto r = mcr::simulate_risk(book.model, book.pf, 20'000,
+                                        400 + static_cast<std::uint64_t>(k), conf, nullptr, opt);
+      var[mixed].add(r.tails[0].var);
+    }
+  EXPECT_GT(var[0].sd() / var[1].sd(), 4.0);  // measured about 7
+}
+
+TEST(ShiftMixture, DefensiveComponentBoundsTheWeights) {
+  // Component 0 is unshifted with probability fit.defensive, so W <= 1 / 0.1.
+  const auto book = short_basket();
+  const auto mix = mcr::fit_shift_mixture(book.model, book.pf, 0.999, 5);
+  ASSERT_GE(mix.size(), 5u);  // defensive + four asset jumps (+ the gradient's point)
+  EXPECT_DOUBLE_EQ(mix.probabilities()[0], 0.1);
+  for (double v : mix.components()[0].shift) EXPECT_EQ(v, 0.0);
+  constexpr std::uint64_t kN = 200'000;
+  std::vector<double> pnl(kN), weight(kN);
+  mcr::simulate_pnl_shifted(book.model, book.pf, mix, 8, 0, kN, pnl, weight);
+  EXPECT_LE(*std::max_element(weight.begin(), weight.end()), 10.0 * (1.0 + 1e-12));
+
+  mcr::MixtureFit none;
+  none.defensive = 0.0;
+  const auto bare = mcr::fit_shift_mixture(book.model, book.pf, 0.999, 5, nullptr, none);
+  EXPECT_EQ(bare.size(), mix.size() - 1);
+  mcr::MixtureFit bad;
+  bad.defensive = 1.0;
+  EXPECT_THROW((void)mcr::fit_shift_mixture(book.model, book.pf, 0.999, 5, nullptr, bad),
+               std::invalid_argument);
+}
+
+TEST(ShiftMixture, LongOnlyBookNeedsOneComponentAndRejectsAnExplicitShift) {
+  const mcr::Asset a{100.0, 0.08, 0.30};
+  const mcr::CorrelatedGbm model({a}, mcr::Matrix::identity(1), 10.0 / 252.0);
+  const mcr::Portfolio pf{{100.0}};
+  const double conf[] = {0.99};
+  mcr::RiskOptions opt;
+  opt.importance_sampling = true;
+  opt.shift_mixture = true;
+  const auto r = mcr::simulate_risk(model, pf, 200'000, 3, conf, nullptr, opt);
+  EXPECT_EQ(r.shift_components, 2u);  // the defensive one and one shift
+  const auto exact = mcr::analytic::single_asset_tail_risk(a, 100.0, 10.0 / 252.0, 0.99);
+  EXPECT_NEAR(r.tails[0].var, exact.var, 4e-3 * exact.var);
+  opt.importance_shift = 2.0;
+  EXPECT_THROW((void)mcr::simulate_risk(model, pf, 1000, 3, conf, nullptr, opt),
+               std::invalid_argument);
+  EXPECT_THROW((void)mcr::fit_shift_mixture(model, pf, 1.0, 1), std::invalid_argument);
+}

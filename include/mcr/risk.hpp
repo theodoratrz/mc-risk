@@ -320,6 +320,128 @@ struct WeightedSplit {
   return out;
 }
 
+// Paths per pilot stage of fit_shift_mixture.
+inline constexpr std::uint64_t kPilotPaths = std::uint64_t{1} << 14;
+
+// The importance-sampling mixture for VaR at `confidence`, fitted by pilot
+// stages of kPilotPaths paths each, on seeds derived from `seed` (the main
+// run's paths are not reused):
+//  1. the single gradient shift (loss_shift at Phi^-1(confidence)) gives the
+//     loss level, an estimate of VaR;
+//  2. the loss region's design points at that level give the components
+//     (loss_shift_mixture), which find the directions losses come from, plus
+//     the defensive unshifted component;
+//  3. fit.cross_entropy_steps updates move each shifted component to the
+//     weighted mean of the pilot's tail paths it is responsible for (radially,
+//     along its own direction, by default), and share 1 - defensive between
+//     them by their part of the tail, with a floor of 0.1%. A design point
+//     sits on the region's edge; for a curved region the tail's mean is a
+//     better centre.
+// The means are taken over the shifted correlated normals w' = L z' and mapped
+// back with L^-1, so the pilot runs the batched kernel. Deterministic in seed.
+[[nodiscard]] inline ShiftMixture fit_shift_mixture(const CorrelatedGbm& model,
+                                                    const Portfolio& pf, double confidence,
+                                                    std::uint64_t seed, ThreadPool* pool = nullptr,
+                                                    const MixtureFit& fit = {}) {
+  if (!(confidence > 0.0 && confidence < 1.0))
+    throw std::invalid_argument("fit_shift_mixture: confidence must be in (0, 1)");
+  constexpr std::uint64_t kStageSeed = 0x9E3779B97F4A7C15ULL;
+  const auto np = static_cast<std::size_t>(kPilotPaths);
+  const std::size_t na = model.size();
+  const double sd = norm_inv(confidence);
+  const double conf[] = {confidence};
+  std::vector<double> x(np), wt(np);
+
+  const MeanShift single = loss_shift(model, pf, sd);
+  simulate_pnl_shifted(model, pf, single, seed ^ kStageSeed, 0, np, x, wt, pool);
+  const double level = weighted_tail_risks(x, wt, conf, pool)[0].var;
+  ShiftMixture mix = loss_shift_mixture(model, pf, level, sd, fit);
+  const std::size_t first_shifted = fit.defensive > 0.0 ? 1 : 0;
+
+  const Matrix& l = model.cholesky_factor();
+  // v <- L^-1 v (forward substitution) and v <- L^-T v (back substitution).
+  auto solve_l = [&](std::vector<double>& v) {
+    for (std::size_t k = 0; k < na; ++k) {
+      for (std::size_t j = 0; j < k; ++j) v[k] -= l(k, j) * v[j];
+      v[k] /= l(k, k);
+    }
+  };
+  auto solve_lt = [&](std::vector<double>& v) {
+    for (std::size_t k = na; k-- > 0;) {
+      for (std::size_t j = k + 1; j < na; ++j) v[k] -= l(j, k) * v[j];
+      v[k] /= l(k, k);
+    }
+  };
+  for (int stage = 1; stage <= fit.cross_entropy_steps; ++stage) {
+    const std::size_t nk = mix.size();
+    std::vector<double> wp(np * na), resp(np * nk);
+    std::vector<double> w(na * kBatch), prices(na * kBatch), a(nk * kBatch);
+    for (std::size_t i = 0; i < np; i += kBatch) {
+      const std::size_t m = std::min<std::size_t>(kBatch, np - i);
+      detail::mixture_batch(model, pf, mix, seed ^ (kStageSeed + static_cast<std::uint64_t>(stage)),
+                            i, m, w, prices, a, &x[i], &wt[i], &wp[i * na], &resp[i * nk]);
+    }
+    const double var = weighted_tail_risks(x, wt, conf, pool)[0].var;
+    // Per component: its direction d (unit, in z) and, as e = L^-T d, the
+    // projection z' . d = e . w'.
+    std::vector<std::vector<double>> dir(nk), proj(nk);
+    for (std::size_t c = first_shifted; c < nk; ++c) {
+      std::vector<double> theta = mix.components()[c].shift;  // L theta
+      solve_l(theta);
+      const double norm = std::sqrt(detail::norm_sq(theta));
+      if (!(norm > 0.0)) continue;
+      for (double& v : theta) v /= norm;
+      dir[c] = theta;
+      solve_lt(theta);
+      proj[c] = std::move(theta);
+    }
+    std::vector<double> mass(nk, 0.0), radius(nk, 0.0), mean(nk * na, 0.0);
+    for (std::size_t i = 0; i < np; ++i) {
+      if (!(x[i] <= -var)) continue;
+      for (std::size_t c = first_shifted; c < nk; ++c) {
+        const double f = wt[i] * resp[i * nk + c];
+        mass[c] += f;
+        if (fit.radial) {
+          if (proj[c].empty()) continue;
+          double t = 0.0;
+          for (std::size_t k = 0; k < na; ++k) t += proj[c][k] * wp[i * na + k];
+          radius[c] += f * t;
+        } else {
+          for (std::size_t k = 0; k < na; ++k) mean[c * na + k] += f * wp[i * na + k];
+        }
+      }
+    }
+    double total = 0.0;
+    for (std::size_t c = first_shifted; c < nk; ++c) total += mass[c];
+    if (!(total > 0.0)) break;
+    std::vector<MeanShift> comps;
+    std::vector<double> probs;
+    if (first_shifted == 1) {
+      comps.push_back(mix.components()[0]);
+      probs.push_back(fit.defensive);
+    }
+    for (std::size_t c = first_shifted; c < nk; ++c) {
+      std::vector<double> theta;
+      if (mass[c] > 0.0 && fit.radial && !dir[c].empty() && radius[c] > 0.0) {
+        theta = dir[c];
+        for (double& v : theta) v *= radius[c] / mass[c];
+      } else if (mass[c] > 0.0 && !fit.radial) {
+        theta.assign(mean.begin() + static_cast<std::ptrdiff_t>(c * na),
+                     mean.begin() + static_cast<std::ptrdiff_t>((c + 1) * na));
+        for (double& v : theta) v /= mass[c];
+        solve_l(theta);
+      }
+      if (theta.empty())
+        comps.push_back(mix.components()[c]);
+      else
+        comps.emplace_back(model, theta);
+      probs.push_back((1.0 - fit.defensive) * std::max(mass[c] / total, 1e-3));
+    }
+    mix = ShiftMixture(std::move(comps), std::move(probs));
+  }
+  return mix;
+}
+
 struct RiskReport {
   Moments pnl;                  // P&L distribution: per-chunk in path order, chunks merged in
                                 // order; empty with importance sampling
@@ -327,6 +449,7 @@ struct RiskReport {
                                 // computed from the pair means (paired values are not
                                 // independent); NaN with importance sampling
   std::vector<TailRisk> tails;  // one per requested confidence, in request order
+  std::size_t shift_components = 0;  // importance sampling: shifts in the mixture (1 = single)
 };
 
 struct RiskOptions {
@@ -350,6 +473,15 @@ struct RiskOptions {
   // with antithetic.
   bool importance_sampling = false;
   double importance_shift = std::numeric_limits<double>::quiet_NaN();
+
+  // With importance_sampling: a mixture of shifts, one per design point of the
+  // loss region (loss_shift_mixture), instead of one shift along the P&L
+  // gradient, fitted to the deepest confidence by fit_shift_mixture (three
+  // pilot stages of kPilotPaths paths). For books whose loss region is curved
+  // or comes from several directions, such as short positions over long
+  // horizons. Cannot be combined with an explicit importance_shift.
+  bool shift_mixture = false;
+  MixtureFit mixture_fit{};
 };
 
 namespace detail {
@@ -365,14 +497,21 @@ namespace detail {
     for (double c : confidences) top = std::max(top, c);
     sd = norm_inv(top);
   }
-  const MeanShift ms = loss_shift(model, pf, sd);
+  const MeanShift single = loss_shift(model, pf, sd);
+  ShiftMixture mix({single}, {1.0});
+  if (opt.shift_mixture && !confidences.empty()) {
+    double deepest = 0.0;
+    for (double c : confidences) deepest = std::max(deepest, c);
+    mix = fit_shift_mixture(model, pf, deepest, seed, pool, opt.mixture_fit);
+  }
   const auto n = static_cast<std::size_t>(n_paths);
   const auto values = std::make_unique_for_overwrite<double[]>(n);
   const auto weights = std::make_unique_for_overwrite<double[]>(n);
   const std::span<double> x(values.get(), n);
   const std::span<double> w(weights.get(), n);
-  simulate_pnl_shifted(model, pf, ms, seed, 0, n_paths, x, w, pool);
+  simulate_pnl_shifted(model, pf, mix, seed, 0, n_paths, x, w, pool);
   RiskReport report;
+  report.shift_components = mix.size();
   report.mean_std_error = std::numeric_limits<double>::quiet_NaN();
   report.tails = weighted_tail_risks(x, w, confidences, pool);
   return report;
@@ -393,6 +532,8 @@ namespace detail {
     throw std::invalid_argument("simulate_risk: antithetic pairs need an even path count");
   if (opt.antithetic && opt.importance_sampling)
     throw std::invalid_argument("simulate_risk: antithetic and importance sampling do not combine");
+  if (opt.shift_mixture && !std::isnan(opt.importance_shift))
+    throw std::invalid_argument("simulate_risk: a shift mixture places its own shifts");
   if (opt.importance_sampling) return detail::simulate_risk_shifted(model, pf, n_paths, seed,
                                                                    confidences, pool, opt);
   const auto buffer = std::make_unique_for_overwrite<double[]>(static_cast<std::size_t>(n_paths));

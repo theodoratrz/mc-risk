@@ -401,4 +401,420 @@ inline void simulate_pnl_shifted(const CorrelatedGbm& model, const Portfolio& pf
   }
 }
 
+// ------------------------------------------------------------ mixture of shifts
+//
+// One shift serves a loss region with one nearest point. Short positions make
+// the P&L concave in z, and their losses come from any one asset jumping up: the
+// loss region then has several nearest points ("design points"), and a single
+// shift between them reaches none. A mixture draws each path's shift from
+// several components and weights it by the whole mixture density (the balance
+// heuristic of multiple importance sampling):
+//   W = phi(z') / sum_k p_k phi(z' - theta_k) = 1 / sum_k p_k exp(theta_k . z' - |theta_k|^2 / 2),
+// which is unbiased and bounded by 1 / p_k wherever component k dominates.
+class ShiftMixture {
+ public:
+  ShiftMixture() = default;
+
+  // Throws std::invalid_argument if there are no components, more than
+  // kMaxComponents, sizes differ, or a weight is not positive and finite.
+  // Weights are normalised to probabilities.
+  ShiftMixture(std::vector<MeanShift> components, std::vector<double> weights)
+      : components_(std::move(components)) {
+    const std::size_t k = components_.size();
+    if (k == 0 || k > kMaxComponents)
+      throw std::invalid_argument("ShiftMixture: need 1 to 64 components");
+    if (weights.size() != k) throw std::invalid_argument("ShiftMixture: one weight per component");
+    double total = 0.0;
+    for (double w : weights) {
+      if (!(w > 0.0) || !std::isfinite(w))
+        throw std::invalid_argument("ShiftMixture: weights must be positive and finite");
+      total += w;
+    }
+    for (const MeanShift& c : components_)
+      if (c.shift.size() != components_[0].shift.size() || c.tilt.size() != c.shift.size())
+        throw std::invalid_argument("ShiftMixture: components differ in size");
+    double cum = 0.0;
+    const std::size_t na = components_[0].shift.size();
+    for (std::size_t i = 0; i < k; ++i) {
+      prob_.push_back(weights[i] / total);
+      cum += prob_.back();
+      cumulative_.push_back(i + 1 == k ? 1.0 : cum);
+      log_prob_minus_half_.push_back(math::log(prob_.back()) - components_[i].half_norm_sq);
+      for (std::size_t a = 0; a < na; ++a) {
+        shift_table_.push_back(components_[i].shift[a]);
+        eta_table_.push_back(-components_[i].tilt[a]);
+      }
+    }
+  }
+
+  static constexpr std::size_t kMaxComponents = 64;
+
+  [[nodiscard]] std::size_t size() const noexcept { return components_.size(); }
+  [[nodiscard]] const std::vector<MeanShift>& components() const noexcept { return components_; }
+  [[nodiscard]] const std::vector<double>& probabilities() const noexcept { return prob_; }
+  // Component for a uniform u in [0, 1): the number of cumulative
+  // probabilities at or below u (branch-free, so it vectorises).
+  [[nodiscard]] std::size_t pick(double u) const noexcept {
+    std::size_t c = 0;
+    for (std::size_t k = 0; k + 1 < cumulative_.size(); ++k) c += u >= cumulative_[k];
+    return c;
+  }
+  // shift_table()[c * assets + k] = component c's shift of w_k; eta_table()
+  // likewise holds L^-T theta_c (so theta_c . z' = eta_c . w').
+  [[nodiscard]] const std::vector<double>& shift_table() const noexcept { return shift_table_; }
+  [[nodiscard]] const std::vector<double>& eta_table() const noexcept { return eta_table_; }
+  // log p_k - |theta_k|^2 / 2
+  [[nodiscard]] double log_prob_minus_half(std::size_t k) const noexcept {
+    return log_prob_minus_half_[k];
+  }
+
+ private:
+  std::vector<MeanShift> components_;
+  std::vector<double> prob_;
+  std::vector<double> cumulative_;
+  std::vector<double> log_prob_minus_half_;
+  std::vector<double> shift_table_;
+  std::vector<double> eta_table_;
+};
+
+namespace detail {
+
+// One batch [i, i + kBatch) of the mixture kernel; outputs for the first m
+// paths. w and prices hold size() * kBatch values, a holds mix.size() * kBatch.
+// Optionally also the shifted correlated normals, w_out[j * size() + k] = w'_k
+// of path i + j, and each component's share of the mixture density at the
+// path, resp_out[j * mix.size() + c] (what a cross-entropy update needs).
+inline void mixture_batch(const CorrelatedGbm& model, const Portfolio& pf, const ShiftMixture& mix,
+                          std::uint64_t seed, std::uint64_t i, std::size_t m,
+                          std::span<double> w, std::span<double> prices, std::span<double> a,
+                          double* pnl, double* weight, double* w_out, double* resp_out) noexcept {
+  const std::size_t na = model.size();
+  const std::size_t nk = mix.size();
+  const double* shifts = mix.shift_table().data();
+  const double* etas = mix.eta_table().data();
+  std::uint64_t lo[kBatch];
+  std::uint64_t hi[kBatch];
+  std::size_t comp[kBatch];
+  model.correlated_normals_batch(seed, i, w);
+  philox_blocks<kBatch>(seed, i, (na + 1) / 2, lo, hi);
+  for (std::size_t j = 0; j < kBatch; ++j) comp[j] = mix.pick(to_unit(lo[j])) * na;
+  for (std::size_t k = 0; k < na; ++k) {
+    double* wk = &w[k * kBatch];
+    for (std::size_t j = 0; j < kBatch; ++j) wk[j] += shifts[comp[j] + k];
+  }
+  // a_c = log p_c + theta_c . z' - |theta_c|^2 / 2, with theta_c . z' = eta_c . w'.
+  for (std::size_t c = 0; c < nk; ++c) {
+    double* ac = &a[c * kBatch];
+    const double start = mix.log_prob_minus_half(c);
+    for (std::size_t j = 0; j < kBatch; ++j) ac[j] = start;
+    for (std::size_t k = 0; k < na; ++k) {
+      const double e = etas[c * na + k];
+      const double* wk = &w[k * kBatch];
+      for (std::size_t j = 0; j < kBatch; ++j) ac[j] = math::muladd(e, wk[j], ac[j]);
+    }
+  }
+  if (w_out != nullptr)
+    for (std::size_t j = 0; j < m; ++j)
+      for (std::size_t k = 0; k < na; ++k) w_out[j * na + k] = w[k * kBatch + j];
+  model.prices_from_normals(w, false, prices);
+  batch_pnl<1>(model, pf, prices, m, pnl);
+  // W = exp(-logsumexp_c a_c), with the largest term factored out; each loop
+  // runs across the batch.
+  double top[kBatch];
+  double sum[kBatch];
+  for (std::size_t j = 0; j < kBatch; ++j) top[j] = a[j];
+  for (std::size_t c = 1; c < nk; ++c)
+    for (std::size_t j = 0; j < kBatch; ++j) top[j] = std::max(top[j], a[c * kBatch + j]);
+  for (std::size_t j = 0; j < kBatch; ++j) sum[j] = 0.0;
+  for (std::size_t c = 0; c < nk; ++c) {
+    double* ac = &a[c * kBatch];
+    for (std::size_t j = 0; j < kBatch; ++j) {
+      ac[j] = math::exp(ac[j] - top[j]);
+      sum[j] += ac[j];
+    }
+  }
+  for (std::size_t j = 0; j < m; ++j) weight[j] = math::exp(-(top[j] + math::log(sum[j])));
+  if (resp_out != nullptr)
+    for (std::size_t j = 0; j < m; ++j)
+      for (std::size_t c = 0; c < nk; ++c) resp_out[j * nk + c] = a[c * kBatch + j] / sum[j];
+}
+
+}  // namespace detail
+
+// P&L and balance-heuristic weight of paths [first, last) under a mixture. Path
+// i picks its component from block (size() + 1) / 2 of its own Philox stream,
+// the first one the normals leave unused, so everything is still a pure
+// function of (seed, i, mixture). A one-component mixture gives exactly
+// simulate_pnl_shifted's values and weights for that component.
+inline void simulate_pnl_shifted(const CorrelatedGbm& model, const Portfolio& pf,
+                                 const ShiftMixture& mix, std::uint64_t seed, std::uint64_t first,
+                                 std::uint64_t last, std::span<double> pnl,
+                                 std::span<double> weight, ThreadPool* pool = nullptr) {
+  if (mix.size() == 0) throw std::invalid_argument("simulate_pnl_shifted: empty mixture");
+  if (mix.size() == 1) {
+    simulate_pnl_shifted(model, pf, mix.components()[0], seed, first, last, pnl, weight, pool);
+    return;
+  }
+  detail::check_pnl_args(model, pf, first, last, pnl.size(), 1, "simulate_pnl_shifted");
+  if (weight.size() != pnl.size())
+    throw std::invalid_argument("simulate_pnl_shifted: weight size does not match P&L size");
+  if (mix.components()[0].shift.size() != model.size())
+    throw std::invalid_argument("simulate_pnl_shifted: shift size does not match model");
+  if (pool != nullptr) {
+    for_each_chunk(pool, last - first, [&](std::uint64_t, PathRange r) {
+      const auto off = static_cast<std::size_t>(r.first);
+      const auto len = static_cast<std::size_t>(r.last - r.first);
+      simulate_pnl_shifted(model, pf, mix, seed, first + r.first, first + r.last,
+                           pnl.subspan(off, len), weight.subspan(off, len));
+    });
+    return;
+  }
+  std::vector<double> w(model.size() * kBatch);
+  std::vector<double> prices(model.size() * kBatch);
+  std::vector<double> a(mix.size() * kBatch);
+  for (std::uint64_t i = first; i < last;) {
+    const auto m = static_cast<std::size_t>(std::min<std::uint64_t>(kBatch, last - i));
+    const auto at = static_cast<std::size_t>(i - first);
+    detail::mixture_batch(model, pf, mix, seed, i, m, w, prices, a, &pnl[at], &weight[at],
+                          nullptr, nullptr);
+    i += m;
+  }
+}
+
+namespace detail {
+
+// The P&L as a function of the independent normals z, and its gradient in z:
+//   g(z) = sum_k q_k S_k (e^{d_k + s_k w_k} - 1),  w = L z,
+//   dg/dz = L^T b,  b_k = q_k S_k s_k e^{d_k + s_k w_k}.
+// math::exp keeps the design points, and so the mixture, platform-independent.
+class PnlSurface {
+ public:
+  PnlSurface(const CorrelatedGbm& model, const Portfolio& pf) : model_(model), pf_(pf) {
+    for (const Asset& a : model.assets()) {
+      drift_.push_back(gbm_drift_term(a.drift, a.vol, model.horizon()));
+      vol_.push_back(gbm_vol_term(a.vol, model.horizon()));
+    }
+  }
+
+  double operator()(std::span<const double> z, std::span<double> grad) const {
+    const std::size_t n = model_.size();
+    const Matrix& l = model_.cholesky_factor();
+    std::vector<double> b(n);
+    double g = 0.0;
+    for (std::size_t k = 0; k < n; ++k) {
+      double w = 0.0;
+      for (std::size_t i = 0; i <= k; ++i) w += l(k, i) * z[i];
+      const double e = math::exp(drift_[k] + vol_[k] * w);
+      const double value = pf_.quantity[k] * model_.assets()[k].spot;
+      g += value * (e - 1.0);
+      b[k] = value * vol_[k] * e;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      double x = 0.0;
+      for (std::size_t k = i; k < n; ++k) x += l(k, i) * b[k];
+      grad[i] = x;
+    }
+    return g;
+  }
+
+ private:
+  const CorrelatedGbm& model_;
+  const Portfolio& pf_;
+  std::vector<double> drift_;
+  std::vector<double> vol_;
+};
+
+inline double norm_sq(std::span<const double> v) {
+  double s = 0.0;
+  for (double x : v) s += x * x;
+  return s;
+}
+
+}  // namespace detail
+
+// How a shift mixture is built and fitted (loss_shift_mixture, fit_shift_mixture).
+struct MixtureFit {
+  // Design points kept, nearest first (not counting the defensive component).
+  std::size_t max_components = 16;
+  // Design points whose asymptotic tail mass phi(beta) / beta is below this
+  // fraction of the nearest one's are dropped.
+  double min_mass = 0.01;
+  // Probability of an unshifted component. It bounds every weight by
+  // 1 / defensive, so a loss direction the other components miss costs
+  // efficiency instead of blowing up the variance or biasing the estimate.
+  double defensive = 0.1;
+  // Cross-entropy updates move each component only along its own direction
+  // (a 1-D mean), rather than to the full mean vector of its tail paths, which
+  // in many dimensions is mostly pilot noise.
+  bool radial = true;
+  int cross_entropy_steps = 2;
+};
+
+// Design points of the loss region {P&L <= -loss_level}: its locally nearest
+// points to the origin in z, where the tail probability concentrates. Searched
+// from the P&L gradient's direction and from each position's own loss direction
+// (the z-direction that moves its asset's w_k alone, signed so the position
+// loses). Each start is followed along its ray to the surface, then refined by
+// the Hasofer-Lind-Rackwitz-Fiessler iteration (kept only if it converges to a
+// nearer surface point). Points closer than 5% of their size merge, and points
+// with an asymptotic tail mass phi(beta) / beta under min_mass of the largest
+// one's are dropped, as are those past max_components. Returns them nearest
+// first; empty if loss_level <= 0 or no start reaches the surface within 12 sd.
+[[nodiscard]] inline std::vector<std::vector<double>> loss_design_points(
+    const CorrelatedGbm& model, const Portfolio& pf, double loss_level,
+    std::size_t max_components = 16, double min_mass = 0.01) {
+  if (pf.quantity.size() != model.size())
+    throw std::invalid_argument("loss_design_points: portfolio size does not match model");
+  if (!(loss_level > 0.0) || !std::isfinite(loss_level)) return {};
+  const std::size_t n = model.size();
+  const Matrix& l = model.cholesky_factor();
+  const detail::PnlSurface g(model, pf);
+  std::vector<double> grad(n);
+
+  std::vector<std::vector<double>> starts;
+  bool has_gradient = false;
+  {
+    std::vector<double> zero(n, 0.0);
+    (void)g(zero, grad);
+    const double norm = std::sqrt(detail::norm_sq(grad));
+    if (norm > 0.0) {
+      for (double& x : grad) x = -x / norm;
+      starts.push_back(grad);
+      has_gradient = true;
+    }
+  }
+  for (std::size_t k = 0; k < n; ++k) {
+    if (pf.quantity[k] == 0.0) continue;
+    std::vector<double> u(n, 0.0);  // row k of L: unit length, moves w_k by 1 per unit
+    const double sign = pf.quantity[k] > 0.0 ? -1.0 : 1.0;
+    for (std::size_t i = 0; i <= k; ++i) u[i] = sign * l(k, i);
+    starts.push_back(std::move(u));
+  }
+
+  struct Point {
+    std::vector<double> z;
+    double beta;
+    bool from_gradient;
+  };
+  std::vector<Point> found;
+  std::vector<double> z(n), next(n);
+  for (const auto& u : starts) {
+    // First crossing of P&L = -loss_level along the ray, then bisection.
+    auto at = [&](double r) {
+      for (std::size_t i = 0; i < n; ++i) z[i] = r * u[i];
+      return g(z, grad) + loss_level;
+    };
+    constexpr double kStep = 0.25, kMax = 12.0;
+    double r0 = 0.0, r1 = kStep;
+    while (r1 <= kMax && at(r1) > 0.0) {
+      r0 = r1;
+      r1 += kStep;
+    }
+    if (r1 > kMax) continue;
+    for (int it = 0; it < 60; ++it) {
+      const double mid = 0.5 * (r0 + r1);
+      (at(mid) > 0.0 ? r0 : r1) = mid;
+    }
+    (void)at(r1);
+    std::vector<double> ray = z;
+    const double ray_beta = std::sqrt(detail::norm_sq(ray));
+
+    // HL-RF: z <- ((grad . z - h) / |grad|^2) grad, with h = P&L + loss_level.
+    bool converged = false;
+    for (int it = 0; it < 100 && !converged; ++it) {
+      const double h = g(z, grad) + loss_level;
+      const double gg = detail::norm_sq(grad);
+      if (!(gg > 0.0)) break;
+      double gz = 0.0;
+      for (std::size_t i = 0; i < n; ++i) gz += grad[i] * z[i];
+      const double scale = (gz - h) / gg;
+      double step = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        next[i] = scale * grad[i];
+        step += (next[i] - z[i]) * (next[i] - z[i]);
+      }
+      z.swap(next);
+      converged = step <= 1e-24 * std::max(1.0, detail::norm_sq(z));
+    }
+    const double h = g(z, grad) + loss_level;
+    const double beta = std::sqrt(detail::norm_sq(z));
+    const bool better = converged && std::abs(h) <= 1e-9 * loss_level && beta <= ray_beta;
+    const bool from_gradient = found.empty() && &u == &starts.front() && has_gradient;
+    found.push_back(better ? Point{z, beta, from_gradient}
+                           : Point{std::move(ray), ray_beta, from_gradient});
+  }
+  if (found.empty()) return {};
+
+  std::stable_sort(found.begin(), found.end(),
+                   [](const Point& a, const Point& b) { return a.beta < b.beta; });
+  auto mass = [](double beta) {  // phi(beta) / beta, up to a constant
+    return math::exp(-0.5 * beta * beta) / std::max(beta, 1.0);
+  };
+  const double top = mass(found[0].beta);
+  std::vector<std::vector<double>> out;
+  // The gradient start's point is always kept: when the cap cuts off many
+  // similar directions (a large short basket), it is the one component that
+  // covers all of them at once.
+  std::vector<double> gradient_point;
+  for (const Point& p : found)
+    if (p.from_gradient) gradient_point = p.z;
+  for (const Point& p : found) {
+    if (out.size() == max_components || mass(p.beta) < min_mass * top) break;
+    bool duplicate = false;
+    for (const auto& q : out) {
+      std::vector<double> d(n);
+      for (std::size_t i = 0; i < n; ++i) d[i] = p.z[i] - q[i];
+      duplicate = duplicate || std::sqrt(detail::norm_sq(d)) <
+                                   0.05 * (p.beta + std::sqrt(detail::norm_sq(q)));
+    }
+    if (!duplicate) out.push_back(p.z);
+  }
+  if (!gradient_point.empty()) {
+    bool kept = false;
+    for (const auto& q : out) {
+      double d = 0.0;
+      for (std::size_t i = 0; i < n; ++i) d += (q[i] - gradient_point[i]) * (q[i] - gradient_point[i]);
+      kept = kept || std::sqrt(d) < 0.05 * (std::sqrt(detail::norm_sq(q)) +
+                                            std::sqrt(detail::norm_sq(gradient_point)));
+    }
+    if (!kept) out.push_back(std::move(gradient_point));
+  }
+  return out;
+}
+
+// A mixture with one component per design point at loss_level, each weighted
+// by its asymptotic tail mass phi(beta) / beta, after an unshifted component of
+// probability fit.defensive (if positive; it is component 0). Without design
+// points (no loss that large within 12 sd, or loss_level <= 0) the shifted
+// part is the single gradient shift loss_shift(model, pf, fallback_sd).
+[[nodiscard]] inline ShiftMixture loss_shift_mixture(const CorrelatedGbm& model,
+                                                     const Portfolio& pf, double loss_level,
+                                                     double fallback_sd,
+                                                     const MixtureFit& fit = {}) {
+  if (!(fit.defensive >= 0.0 && fit.defensive < 1.0))
+    throw std::invalid_argument("loss_shift_mixture: defensive probability must be in [0, 1)");
+  const auto points =
+      loss_design_points(model, pf, loss_level, fit.max_components, fit.min_mass);
+  std::vector<MeanShift> comps;
+  std::vector<double> weights;
+  if (points.empty()) {
+    comps.push_back(loss_shift(model, pf, fallback_sd));
+    weights.push_back(1.0);
+  }
+  for (const auto& z : points) {
+    const double beta = std::sqrt(detail::norm_sq(z));
+    comps.emplace_back(model, z);
+    weights.push_back(math::exp(-0.5 * beta * beta) / std::max(beta, 1.0));
+  }
+  // Shifted components share 1 - defensive in proportion to their mass.
+  double total = 0.0;
+  for (double w : weights) total += w;
+  for (double& w : weights) w = (1.0 - fit.defensive) * w / total;
+  if (fit.defensive > 0.0) {
+    comps.insert(comps.begin(), MeanShift(model, std::vector<double>(model.size(), 0.0)));
+    weights.insert(weights.begin(), fit.defensive);
+  }
+  return ShiftMixture(std::move(comps), std::move(weights));
+}
+
 }  // namespace mcr

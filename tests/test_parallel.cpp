@@ -205,3 +205,28 @@ TEST(Determinism, ImportanceSampledRiskIsBitIdenticalForAnyThreadCount) {
     }
   }
 }
+
+TEST(Determinism, ShiftMixtureRiskIsBitIdenticalForAnyThreadCount) {
+  // Three similar short positions on uncorrelated assets over a year: losses
+  // come from any one of them, so the mixture has several components.
+  const mcr::CorrelatedGbm model({{100.0, 0.05, 0.6}, {90.0, 0.04, 0.6}, {110.0, 0.05, 0.55}},
+                                 mcr::Matrix::identity(3), 1.0);
+  const mcr::Portfolio pf{{-1.0, -1.1, -0.9}};
+  const double conf[] = {0.99, 0.999};
+  mcr::RiskOptions opt;
+  opt.importance_sampling = true;
+  opt.shift_mixture = true;
+  for (std::uint64_t n : {std::uint64_t{100}, 30 * mcr::kPathsPerChunk + 777}) {
+    const auto ref = mcr::simulate_risk(model, pf, n, 43, conf, nullptr, opt);
+    EXPECT_GT(ref.shift_components, 2u);
+    for (auto& pool : pools()) {
+      const auto r = mcr::simulate_risk(model, pf, n, 43, conf, pool.get(), opt);
+      const std::size_t threads = pool ? pool->size() : 0;
+      EXPECT_EQ(r.shift_components, ref.shift_components);
+      for (std::size_t k = 0; k < ref.tails.size(); ++k) {
+        EXPECT_TRUE(same_bits(r.tails[k].var, ref.tails[k].var)) << threads << " threads, n=" << n;
+        EXPECT_TRUE(same_bits(r.tails[k].cvar, ref.tails[k].cvar)) << threads << " threads, n=" << n;
+      }
+    }
+  }
+}
