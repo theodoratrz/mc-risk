@@ -47,8 +47,8 @@ def init(cfg: Config) -> None:
         print("topic: already there")
     try:
         # A short ack deadline so a dead worker's shard comes back quickly; the
-        # client library keeps extending it while a live worker is busy.
-        subscriber.create_subscription(name=sub, topic=topic, ack_deadline_seconds=10)
+        # worker heartbeat keeps extending it while a live worker is busy.
+        subscriber.create_subscription(name=sub, topic=topic, ack_deadline_seconds=10)  # worker.ACK_DEADLINE
         print("subscription: created", sub)
     except AlreadyExists:
         print("subscription: already there")

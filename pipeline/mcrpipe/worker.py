@@ -161,19 +161,23 @@ def _safe_handle(cfg: Config, data: bytes) -> Outcome:
         return Outcome.NACK
 
 
+ACK_DEADLINE = 10  # seconds: how long a dead worker's shard waits before redelivery
+HEARTBEAT = 4      # seconds between lease extensions while a shard runs
+
+
 def pull(cfg: Config) -> None:
+    """One message at a time, by synchronous pull. (Streaming pull hands a client
+    a batch and holds the extra messages, even with flow control at 1: one worker
+    then takes every shard, and if it dies they all wait for their leases.)
+    While a shard runs, a heartbeat thread keeps extending its lease; if the
+    worker dies the heartbeat stops and the shard comes back in ACK_DEADLINE."""
+    import threading
+
+    from google.api_core.exceptions import DeadlineExceeded, NotFound
     from google.cloud import pubsub_v1
 
     subscriber = pubsub_v1.SubscriberClient()
     path = subscriber.subscription_path(cfg.project, cfg.subscription)
-
-    def callback(message) -> None:
-        if _safe_handle(cfg, message.data) is Outcome.ACK:
-            message.ack()
-        else:
-            message.nack()
-
-    from google.api_core.exceptions import NotFound
 
     while True:  # until `coordinator init` (or Terraform) has made the subscription
         try:
@@ -183,11 +187,40 @@ def pull(cfg: Config) -> None:
             print(f"worker {cfg.worker_name}: waiting for {path}", flush=True)
             time.sleep(2)
 
-    flow = pubsub_v1.types.FlowControl(max_messages=1)
+    def extend(ack_id: str, seconds: int) -> None:
+        subscriber.modify_ack_deadline(
+            request={"subscription": path, "ack_ids": [ack_id], "ack_deadline_seconds": seconds})
+
     print(f"worker {cfg.worker_name}: pulling {path}", flush=True)
-    future = subscriber.subscribe(path, callback=callback, flow_control=flow)
-    with subscriber:
-        future.result()
+    while True:
+        try:
+            resp = subscriber.pull(request={"subscription": path, "max_messages": 1}, timeout=30)
+        except DeadlineExceeded:
+            continue
+        if not resp.received_messages:
+            time.sleep(0.2)
+            continue
+        received = resp.received_messages[0]
+        stop = threading.Event()
+
+        def heartbeat(ack_id: str = received.ack_id) -> None:
+            while not stop.wait(HEARTBEAT):
+                try:
+                    extend(ack_id, ACK_DEADLINE)
+                except Exception as e:  # noqa: BLE001: the lease may lapse; redelivery is safe
+                    print(f"heartbeat failed: {e!r}", flush=True)
+
+        beat = threading.Thread(target=heartbeat, daemon=True)
+        beat.start()
+        try:
+            outcome = _safe_handle(cfg, received.message.data)
+        finally:
+            stop.set()
+            beat.join()
+        if outcome is Outcome.ACK:
+            subscriber.acknowledge(request={"subscription": path, "ack_ids": [received.ack_id]})
+        else:
+            extend(received.ack_id, 0)  # nack: deliver again now
 
 
 def push(cfg: Config) -> None:

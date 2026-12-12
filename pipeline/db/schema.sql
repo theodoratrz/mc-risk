@@ -86,3 +86,13 @@ end $$;
 
 create trigger shard_events_notify after insert on shard_events
   for each row execute function notify_shard_event();
+
+create function notify_run_update() returns trigger language plpgsql as $$
+begin
+  perform pg_notify('run_updates',
+                    json_build_object('id', new.id, 'status', new.status, 'round', new.round)::text);
+  return new;
+end $$;
+
+create trigger runs_notify after insert or update on runs
+  for each row execute function notify_run_update();

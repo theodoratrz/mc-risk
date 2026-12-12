@@ -17,7 +17,7 @@ class Config:
     subscription: str = field(default_factory=lambda: _env("SHARD_SUBSCRIPTION", "shards-workers"))
     bucket: str = field(default_factory=lambda: _env("SHARD_BUCKET", "mc-risk-shards"))
     database_url: str = field(
-        default_factory=lambda: _env("DATABASE_URL", "postgresql://mcr:mcr@localhost:5432/mcr"))
+        default_factory=lambda: _env("DATABASE_URL", "postgresql://mcr:mcr@localhost:5433/mcr"))
     mcr_risk: str = field(default_factory=lambda: _env("MCR_RISK", "mcr_risk"))
     # A shard that fails this many times is given up on (dead), and its run fails.
     max_attempts: int = field(default_factory=lambda: int(_env("MAX_ATTEMPTS", "3")))

@@ -23,7 +23,8 @@ docker compose run --rm coordinator submit jobs/ten-assets.job --shards 16 --ver
 ```
 
 `--verify` also runs the job in one process and checks the merged report has
-the same bits. Postgres is on `localhost:5432` (user, password and database
+the same bits. The GraphQL API is at <http://localhost:4000/graphql> (GraphiQL
+in a browser), Postgres on `localhost:5433` (user, password and database
 `mcr`). `docker compose down -v` removes everything.
 
 ## Failures
@@ -35,7 +36,7 @@ delivery is:
 
 | Situation | What happens | Events |
 |---|---|---|
-| Worker dies mid-shard | its lease runs out (10 s); another worker gets it | `started`, `lost`, `started`, `done` |
+| Worker dies mid-shard | its heartbeat stops, the lease runs out (10 s), another worker gets it | `started`, `lost`, `started`, `done` |
 | `mcr_risk` fails or times out | message nacked, redelivered at once | `started`, `failed`, `started`, `done` |
 | Fails `MAX_ATTEMPTS` (3) times | shard dead, run failed, message dropped | ... `failed`, `dead` |
 | Delivered after it is done | acknowledged, no work | `duplicate` |
@@ -48,6 +49,27 @@ and fails shard 6 every time.
 Every event is also sent on the Postgres channel `shard_events`
 (`LISTEN shard_events`), for the dashboard's live view.
 
+## GraphQL API
+
+`api/` (TypeScript, GraphQL Yoga, `pg`): runs with their shards, progress,
+events and merged reports, and two subscriptions over server-sent events,
+`shardEvents` and `runUpdated`, fed by Postgres `LISTEN`. The schema is
+`api/src/schema.graphql`; resolver types are generated from it.
+
+```graphql
+{ runs(limit: 5) { name status elapsedSeconds progress { done failed }
+                   report { tails { confidence var { value hex } cvar { value } } } } }
+
+subscription { shardEvents { runId shard attempt kind worker detail at } }
+```
+
+Report values come with their exact hex; `value` is null where the double is
+nan (an importance-sampled run's standard error), which JSON cannot carry.
+Counts are `Float` (exact to 2^53, past `Int`'s 2^31); the seed is a string.
+
+Develop with `npm install && npm run dev` in `api/` (against the compose
+Postgres); `npm test` runs its tests against the same database.
+
 ## Layout
 
 - `db/schema.sql`: runs, shards, shard events, reports and tails.
@@ -55,6 +77,7 @@ Every event is also sent on the Postgres channel `shard_events`
   (an HTTP endpoint for a Cloud Run push subscription).
 - `mcrpipe/coordinator.py`: `init`, `submit`, `wait`; the nightly job will call it.
 - `mcrpipe/report.py`: parses mcr_risk's report (values from the exact hex).
+- `api/`: the GraphQL server.
 - `Dockerfile`: one image, `mcr_risk` built from this repository plus the
   package, for workers and coordinator alike (shard files and the merge must
   come from the same build).
@@ -64,4 +87,4 @@ Tests: `PYTHONPATH=. python3 -m unittest discover tests`.
 ## Not yet
 
 The nightly Dagster job (end-of-day data, calibration, VaR backtest),
-Terraform for GCP, the GraphQL server and the dashboard.
+Terraform for GCP, and the dashboard.
