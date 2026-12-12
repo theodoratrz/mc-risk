@@ -286,20 +286,27 @@ TEST(WeightedTail, MatchesAFullSortWithAndWithoutAPool) {
 }
 
 TEST(WeightedTail, FallsBackToTheWholeSampleWhenTheBracketMisses) {
-  // Every stride-th value (all the fixed sample sees) is a large gain, so the
-  // bracket lands far above the real VaR and the estimator must notice.
-  constexpr std::uint64_t kN = 1 << 18;  // stride 4
+  // Every value in the sample blocks (all the fixed sample sees) is a large
+  // gain, so the bracket lands far above the real VaR and the estimator must
+  // notice.
+  constexpr std::uint64_t kN = 1 << 18;
   std::mt19937_64 gen(3);
   std::normal_distribution<double> normal;
   std::vector<double> x(kN), w(kN);
   for (std::uint64_t i = 0; i < kN; ++i) {
-    x[i] = i % 4 == 0 ? 1e6 + static_cast<double>(i) : normal(gen);
+    x[i] = normal(gen);
     w[i] = std::exp(0.3 * normal(gen));
   }
+  auto plant = [&](double base, double sign) {
+    for (std::uint64_t b = 0; b < mcr::detail::kSampleBlocks; ++b)
+      for (std::uint64_t i = mcr::detail::sample_start(b, kN), e = i + mcr::kBatch; i < e; ++i)
+        x[i] = sign * (base + static_cast<double>(i));
+  };
+  plant(1e6, 1.0);
   const double conf[] = {0.5, 0.99};
   expect_matches_reference(x, w, conf, nullptr);
   // And the other way: the sample sees only large losses.
-  for (std::uint64_t i = 0; i < kN; i += 4) x[i] = -1e6 - static_cast<double>(i);
+  plant(1e6, -1.0);
   const double deep[] = {0.9};
   expect_matches_reference(x, w, deep, nullptr);
 }

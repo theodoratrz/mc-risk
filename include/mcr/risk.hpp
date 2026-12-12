@@ -92,12 +92,43 @@ namespace detail {
   return detail::tail_from(pnl, tail_size(pnl.size(), confidence), confidence);
 }
 
+namespace detail {
+
+// The fixed sample that both tail estimators read their pivot or bracket from:
+// kSampleBlocks blocks of kBatch consecutive values, block b starting at
+// sample_start(b, n), spread evenly over the n values. Consecutive values let a
+// run that does not keep its P&L simulate the sample with the batch kernels
+// before the main pass. Starts are even, so antithetic pairs stay whole; for
+// n >= kMinSampled the blocks do not overlap.
+inline constexpr std::uint64_t kSampleBlocks = 1024;
+inline constexpr std::uint64_t kMinSampled = kSampleBlocks * kBatch;  // 65536 = 4 chunks
+
+[[nodiscard]] constexpr std::uint64_t sample_start(std::uint64_t b, std::uint64_t n) noexcept {
+  return (b * (n / kSampleBlocks)) & ~std::uint64_t{1};
+}
+
+// Pivot for keeping the m_max smallest of n values: in the sample, the order
+// statistic at 1.25x the deepest tail fraction plus 64. Its sampling error is a
+// few percent of that, so falling short of m_max candidates essentially never
+// happens. Reorders `sample`.
+[[nodiscard]] inline double tail_pivot(std::vector<double>& sample, std::uint64_t n,
+                                       std::uint64_t m_max) {
+  const double frac = static_cast<double>(m_max) / static_cast<double>(n);
+  const auto pos = std::min<std::size_t>(
+      sample.size() - 1,
+      static_cast<std::size_t>(1.25 * frac * static_cast<double>(sample.size())) + 64);
+  std::nth_element(sample.begin(), sample.begin() + static_cast<std::ptrdiff_t>(pos), sample.end());
+  return sample[pos];
+}
+
+}  // namespace detail
+
 // VaR and CVaR at each confidence (results in request order) without touching
 // `pnl`, bit-identical to tail_risk on a copy. `pnl` must not contain NaN.
 //
 // Rather than select over all n values, it keeps only candidates: values at or
-// below a pivot taken from a fixed sample, slightly past the deepest quantile
-// requested. The candidates include the m smallest values whenever there are at
+// below a pivot taken from a fixed sample (detail::sample_start), slightly past
+// the deepest quantile requested. The candidates include the m smallest values whenever there are at
 // least m of them, and the m smallest values are the same multiset either way,
 // so the result is exact; if the pivot falls short, it selects over everything.
 // Counting and copying candidates run on `pool` if given, chunk by chunk into
@@ -121,27 +152,20 @@ namespace detail {
   };
 
   // Small samples, or a tail that is most of the sample: select over a copy.
-  constexpr std::uint64_t kMinFiltered = 4 * kPathsPerChunk;
-  if (confidences.empty() || n < kMinFiltered || m_max > n / 4) {
+  if (confidences.empty() || n < detail::kMinSampled || m_max > n / 4) {
     std::vector<double> copy(pnl.begin(), pnl.end());
     measure(copy);
     return out;
   }
 
-  // Pivot: in a sample of every stride-th value, the order statistic at 1.25x
-  // the deepest tail fraction plus 64. Its sampling error is a few percent of
-  // that, so falling short of m_max candidates essentially never happens.
-  constexpr std::uint64_t kSample = 1 << 16;
-  const std::uint64_t stride = std::max<std::uint64_t>(1, n / kSample);
   std::vector<double> sample;
-  sample.reserve(static_cast<std::size_t>(n / stride + 1));
-  for (std::uint64_t i = 0; i < n; i += stride) sample.push_back(pnl[i]);
-  const double frac = static_cast<double>(m_max) / static_cast<double>(n);
-  const auto pos = std::min<std::size_t>(
-      sample.size() - 1,
-      static_cast<std::size_t>(1.25 * frac * static_cast<double>(sample.size())) + 64);
-  std::nth_element(sample.begin(), sample.begin() + static_cast<std::ptrdiff_t>(pos), sample.end());
-  const double pivot = sample[pos];
+  sample.reserve(static_cast<std::size_t>(detail::kMinSampled));
+  for (std::uint64_t b = 0; b < detail::kSampleBlocks; ++b) {
+    const std::uint64_t first = detail::sample_start(b, n);
+    sample.insert(sample.end(), pnl.begin() + static_cast<std::ptrdiff_t>(first),
+                  pnl.begin() + static_cast<std::ptrdiff_t>(first + kBatch));
+  }
+  const double pivot = detail::tail_pivot(sample, n, m_max);
 
   // Count candidates per chunk, then copy them into slots at prefix-sum offsets.
   const auto chunks = static_cast<std::size_t>(chunk_count(n));
@@ -187,6 +211,28 @@ struct WeightedSplit {
   std::vector<WeightedValue> inside;
 };
 
+// Adds values x[i] (weights w[i]) to `s` in order: below lo to the sums, inside
+// [lo, hi] to the values.
+inline void split_into(WeightedSplit& s, const double* x, const double* w, std::size_t count,
+                       double lo, double hi) {
+  for (std::size_t i = 0; i < count; ++i) {
+    if (x[i] < lo) {
+      s.below_w += w[i];
+      s.below_wx = math::muladd(w[i], x[i], s.below_wx);
+      ++s.below_count;
+    } else if (x[i] <= hi) {
+      s.inside.push_back({x[i], w[i]});
+    }
+  }
+}
+
+inline void merge_split(WeightedSplit& total, const WeightedSplit& part) {
+  total.below_w += part.below_w;
+  total.below_wx += part.below_wx;
+  total.below_count += part.below_count;
+  total.inside.insert(total.inside.end(), part.inside.begin(), part.inside.end());
+}
+
 [[nodiscard]] inline WeightedSplit split_weighted(std::span<const double> x,
                                                   std::span<const double> w, double lo, double hi,
                                                   ThreadPool* pool) {
@@ -194,23 +240,11 @@ struct WeightedSplit {
       pool, x.size(),
       [&](PathRange r) {
         WeightedSplit s;
-        for (std::uint64_t i = r.first; i < r.last; ++i) {
-          if (x[i] < lo) {
-            s.below_w += w[i];
-            s.below_wx = math::muladd(w[i], x[i], s.below_wx);
-            ++s.below_count;
-          } else if (x[i] <= hi) {
-            s.inside.push_back({x[i], w[i]});
-          }
-        }
+        split_into(s, x.data() + r.first, w.data() + r.first,
+                   static_cast<std::size_t>(r.last - r.first), lo, hi);
         return s;
       },
-      [](WeightedSplit& total, const WeightedSplit& part) {
-        total.below_w += part.below_w;
-        total.below_wx += part.below_wx;
-        total.below_count += part.below_count;
-        total.inside.insert(total.inside.end(), part.inside.begin(), part.inside.end());
-      });
+      merge_split);
 }
 
 // Walks the sorted values inside the bracket from the mass below it until the
@@ -238,6 +272,54 @@ struct WeightedSplit {
   return false;
 }
 
+struct Bracket {
+  double lo;
+  double hi;
+};
+
+// For each confidence, the bracket of P&L values around VaR read off the fixed
+// sample of (value, weight) pairs: where the sample's own weighted F is within
+// 10% of 1 - alpha, widened by 64 sample values each way (infinite where that
+// runs off the sample). The sample's error there measured about 1%, so VaR is
+// almost always inside. Reorders `sample`.
+[[nodiscard]] inline std::vector<Bracket> weighted_brackets(std::vector<WeightedValue>& sample,
+                                                            std::uint64_t n,
+                                                            std::span<const double> confidences) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  std::sort(sample.begin(), sample.end());
+  std::vector<double> cum(sample.size());
+  double acc = 0.0;
+  for (std::size_t i = 0; i < sample.size(); ++i) cum[i] = acc += sample[i].w;
+  const double nd = static_cast<double>(n);
+  const double per_value = static_cast<double>(sample.size()) / nd;  // sample F = cum / sample size
+  std::vector<Bracket> out;
+  for (double c : confidences) {
+    const double target = nd * (1.0 - c);
+    // First sample index whose F reaches `fraction` of the target.
+    auto index_at = [&](double fraction) {
+      const double want = fraction * target * per_value;
+      return static_cast<std::size_t>(std::lower_bound(cum.begin(), cum.end(), want) - cum.begin());
+    };
+    const std::size_t lo_i = index_at(0.9);
+    const std::size_t hi_i = index_at(1.1);
+    out.push_back({lo_i < 64 ? -kInf : sample[lo_i - 64].x,
+                   hi_i + 64 >= sample.size() ? kInf : sample[hi_i + 64].x});
+  }
+  return out;
+}
+
+// The weighted VaR/CVaR from a split over `bracket` into `out`; false if VaR is
+// not inside the bracket. Sorts the split's values.
+[[nodiscard]] inline bool weighted_tail_from(WeightedSplit& s, Bracket bracket, std::uint64_t n,
+                                             double confidence, TailRisk& out) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const double nd = static_cast<double>(n);
+  const double slack = 4.0 * std::numeric_limits<double>::epsilon() * nd;
+  std::sort(s.inside.begin(), s.inside.end());
+  const bool whole = bracket.lo == -kInf && bracket.hi == kInf;
+  return walk_weighted(s, nd * (1.0 - confidence), slack, whole, confidence, out);
+}
+
 }  // namespace detail
 
 // VaR and CVaR at each confidence (in request order) of the weighted sample
@@ -248,9 +330,7 @@ struct WeightedSplit {
 // weights must be non-negative.
 //
 // It never sorts the whole sample. For each confidence a bracket around VaR is
-// read off a fixed sample of every stride-th value (where the sample's own F is
-// within 10% of 1 - alpha, widened by 64 values each way; the sample's error
-// there measured about 1%, so this rarely misses); one parallel pass
+// read off a fixed sample (detail::weighted_brackets); one parallel pass
 // sums the weight below the bracket and collects the values inside, and only
 // those are sorted. If VaR turns out not to be inside, it uses the whole sample.
 // Under a shift that centres the paths on VaR, half the values are in the tail,
@@ -266,56 +346,33 @@ struct WeightedSplit {
   for (double c : confidences)
     if (!(c > 0.0 && c < 1.0))
       throw std::invalid_argument("weighted_tail_risks: confidence must be in (0, 1)");
-  const double nd = static_cast<double>(n);
-  const double slack = 4.0 * std::numeric_limits<double>::epsilon() * nd;
   constexpr double kInf = std::numeric_limits<double>::infinity();
-
   auto whole = [&](double c) {
     detail::WeightedSplit s = detail::split_weighted(pnl, weight, -kInf, kInf, pool);
-    std::sort(s.inside.begin(), s.inside.end());
     TailRisk t{};
-    (void)detail::walk_weighted(s, nd * (1.0 - c), slack, true, c, t);
+    (void)detail::weighted_tail_from(s, {-kInf, kInf}, n, c, t);
     return t;
   };
 
   std::vector<TailRisk> out;
   out.reserve(confidences.size());
-  constexpr std::uint64_t kMinBracketed = 4 * kPathsPerChunk;
-  if (n < kMinBracketed) {
+  if (n < detail::kMinSampled) {
     for (double c : confidences) out.push_back(whole(c));
     return out;
   }
-
-  constexpr std::uint64_t kSample = 1 << 16;
-  const std::uint64_t stride = std::max<std::uint64_t>(1, n / kSample);
   std::vector<detail::WeightedValue> sample;
-  sample.reserve(static_cast<std::size_t>(n / stride + 1));
-  for (std::uint64_t i = 0; i < n; i += stride) sample.push_back({pnl[i], weight[i]});
-  std::sort(sample.begin(), sample.end());
-  std::vector<double> cum(sample.size());
-  double acc = 0.0;
-  for (std::size_t i = 0; i < sample.size(); ++i) cum[i] = acc += sample[i].w;
-  const double per_value = static_cast<double>(sample.size()) / nd;  // sample F = cum / sample size
-
-  for (double c : confidences) {
-    const double target = nd * (1.0 - c);
-    // First sample index whose F reaches `mass`, as a fraction of target.
-    auto index_at = [&](double fraction) {
-      const double want = fraction * target * per_value;
-      return static_cast<std::size_t>(std::lower_bound(cum.begin(), cum.end(), want) - cum.begin());
-    };
-    const std::size_t lo_i = index_at(0.9);
-    const std::size_t hi_i = index_at(1.1);
-    const double lo = lo_i < 64 ? -kInf : sample[lo_i - 64].x;
-    const double hi = hi_i + 64 >= sample.size() ? kInf : sample[hi_i + 64].x;
-    detail::WeightedSplit s = detail::split_weighted(pnl, weight, lo, hi, pool);
-    std::sort(s.inside.begin(), s.inside.end());
+  sample.reserve(static_cast<std::size_t>(detail::kMinSampled));
+  for (std::uint64_t b = 0; b < detail::kSampleBlocks; ++b)
+    for (std::uint64_t i = detail::sample_start(b, n), e = i + kBatch; i < e; ++i)
+      sample.push_back({pnl[i], weight[i]});
+  const auto brackets = detail::weighted_brackets(sample, n, confidences);
+  for (std::size_t k = 0; k < confidences.size(); ++k) {
+    detail::WeightedSplit s =
+        detail::split_weighted(pnl, weight, brackets[k].lo, brackets[k].hi, pool);
     TailRisk t{};
-    const bool full = lo == -kInf && hi == kInf;
-    if (detail::walk_weighted(s, target, slack, full, c, t))
-      out.push_back(t);
-    else
-      out.push_back(whole(c));
+    out.push_back(detail::weighted_tail_from(s, brackets[k], n, confidences[k], t)
+                      ? t
+                      : whole(confidences[k]));
   }
   return out;
 }

@@ -174,14 +174,14 @@ TEST(TailRisks, ExactWithHeavyTies) {
 }
 
 TEST(TailRisks, FallsBackWhenThePivotIsTooLow) {
-  // The sampled positions (every 15th value here) hold the smallest values, so
-  // the pivot lands among them and leaves ~8k candidates for a 100k tail. The
-  // result must still be exact.
+  // The sample blocks hold the smallest values, so the pivot lands among them
+  // and leaves 64k candidates for a 100k tail. The result must still be exact.
   constexpr std::uint64_t kN = 1'000'000;
-  const std::uint64_t stride = kN / (1 << 16);
   std::vector<double> pnl(kN);
-  for (std::uint64_t i = 0; i < kN; ++i)
-    pnl[i] = i % stride == 0 ? -1e6 - static_cast<double>(i) : static_cast<double>(i % 1000);
+  for (std::uint64_t i = 0; i < kN; ++i) pnl[i] = static_cast<double>(i % 1000);
+  for (std::uint64_t b = 0; b < mcr::detail::kSampleBlocks; ++b)
+    for (std::uint64_t i = mcr::detail::sample_start(b, kN), e = i + mcr::kBatch; i < e; ++i)
+      pnl[i] = -1e6 - static_cast<double>(i);
   const double conf[] = {0.9, 0.99};
   mcr::ThreadPool pool(4);
   expect_tail_risks_match(pnl, conf, nullptr);

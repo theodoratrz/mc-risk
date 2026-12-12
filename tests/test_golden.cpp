@@ -29,7 +29,7 @@ struct Golden {
 
 constexpr Golden kFused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238bcp+1,
                            0x1.912d2d2f1d19fp+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7,
-                           0x1.7db067748ea8p+7,   0x1.a68e6ec6c38cap+7,
+                           0x1.7db067748ea8p+7,   0x1.a68e6ec6c38c9p+7,
                            0x1.31b59e99803d8p+9,  0x1.6b7af8d850a3dp+9};
 constexpr Golden kUnfused = {0x1.dddc2f2d082c6p+2, 0x1.9486af35f8812p-6, 0x1.d12197f0238b9p+1,
                              0x1.912d2d2f1d19ep+11, 0x1.13ef1f2431842p+7, 0x1.43164b0273ae4p+7,
