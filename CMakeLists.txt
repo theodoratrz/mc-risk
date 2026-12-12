@@ -42,6 +42,9 @@ endif()
 add_executable(mcr_cli src/main.cpp)
 target_link_libraries(mcr_cli PRIVATE mcr mcr_options)
 
+add_executable(mcr_risk src/mcr_risk.cpp)
+target_link_libraries(mcr_risk PRIVATE mcr mcr_options)
+
 include(FetchContent)
 
 if(MCR_BUILD_TESTS)
@@ -66,8 +69,12 @@ if(MCR_BUILD_TESTS)
     tests/test_variance_reduction.cpp
     tests/test_importance_sampling.cpp
     tests/test_tail_memory.cpp
-    tests/test_shard.cpp)
+    tests/test_shard.cpp
+    tests/test_risk_cli.cpp)
   target_link_libraries(mcr_tests PRIVATE mcr mcr_options GTest::gtest_main)
+  # test_risk_cli runs the mcr_risk program
+  add_dependencies(mcr_tests mcr_risk)
+  target_compile_definitions(mcr_tests PRIVATE MCR_RISK_BIN="$<TARGET_FILE:mcr_risk>")
   include(GoogleTest)
   gtest_discover_tests(mcr_tests)
 endif()
