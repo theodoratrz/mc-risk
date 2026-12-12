@@ -1,5 +1,6 @@
 #pragma once
-// Branch-free log, exp and sin/cos(2 pi u) for the simulation kernels.
+// Branch-free log, exp, sin/cos(2 pi u) and the normal CDF for the simulation
+// kernels.
 //
 // Why not <cmath>: a call into libm cannot be vectorised, and in the batched
 // kernels libm was about two thirds of the time. These functions use only
@@ -22,6 +23,7 @@
 
 #include <bit>
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 
 namespace mcr::math {
@@ -59,8 +61,8 @@ inline constexpr std::uint64_t kMagicBits = 0x4338000000000000ULL;
 
 }  // namespace detail
 
-// Natural log of a positive, normal, finite x (the only inputs the kernels give
-// it: uniforms in [2^-53, 1]). Zero, negative, subnormal, infinite and NaN
+// Natural log of a positive, normal, finite x (the kernels give it uniforms in
+// [2^-53, 1] and asset prices). Zero, negative, subnormal, infinite and NaN
 // inputs give unspecified results.
 [[nodiscard]] inline double log(double x) noexcept {
   constexpr double ln2_hi = 6.93147180369123816490e-01;
@@ -174,6 +176,55 @@ struct SinCos {
   const bool neg_s = (q & 2) != 0;
   const bool neg_c = ((q + 1) & 2) != 0;
   return {neg_s ? -s : s, neg_c ? -c : c};
+}
+
+namespace detail {
+
+// Chebyshev coefficients of F(t) = (y + k) erfcx(y), y = k (1 + t) / (1 - t),
+// k = 3.5, on t in [-1, 1) (y in [0, inf)), from interpolation at 23 Chebyshev
+// points computed with 50-digit mpmath. erfcx(y) = e^{y^2} erfc(y) is smooth
+// and tends to 1 / (y sqrt(pi)), so F is smooth up to t = 1 and degree 22
+// reaches the rounding floor (Phi(-x) within 7e-16 relative over x in [0, 38]).
+inline constexpr double kErfcxCheb[23] = {
+    1.526687770473027, -1.3233576807771161, 0.4717745274649548, -0.13849365251023676,
+    0.032897958759694215, -0.006027840106706338, 0.0007450768613394293, -2.808895819172916e-05,
+    -1.0543610441854546e-05, 2.1071256103931186e-06, -2.846814837531367e-09,
+    -5.4190067551376616e-08, 4.887266822526252e-09, 1.218471686508766e-09,
+    -2.233506931233315e-10, -2.865939299168533e-11, 8.51077924670911e-12, 8.020048449715942e-13,
+    -3.191846919681988e-13, -2.941501271173505e-14, 1.2176559752138328e-14,
+    1.3805928956365805e-15, -4.831009569085978e-16};
+inline constexpr double kErfcxScale = 3.5;
+
+}  // namespace detail
+
+// The standard normal CDF Phi(x), for any double (NaN in, NaN out). With
+// a = |x|, Phi(-a) = e^{-a^2/2} erfcx(a / sqrt 2) / 2, erfcx from its Chebyshev
+// series, and Phi(x) = 1 - Phi(-a) for x > 0. e^{-a^2/2} is split as
+// e^{-h^2/2} e^{-(a - h)(a + h)/2} with h = a rounded down to a multiple of
+// 1/16, so h^2 is exact and a^2 is never rounded. Relative error within a few
+// ulp for x <= 0 (Phi underflows to 0 below about -38.5), absolute error within
+// about 1e-16 above. Branch-free like the rest, so it vectorises.
+[[nodiscard]] inline double norm_cdf(double x) noexcept {
+  constexpr double kInvSqrt2 = 0.70710678118654752440;
+  const double a = std::min(x < 0.0 ? -x : x, 40.0);  // NaN stays NaN
+  const double y = a * kInvSqrt2;
+  const double t = (y - detail::kErfcxScale) / (y + detail::kErfcxScale);
+  const double t2 = t + t;
+  double b1 = 0.0, b2 = 0.0;
+  for (int i = 22; i >= 1; --i) {
+    const double b0 = muladd(t2, b1, detail::kErfcxCheb[i] - b2);
+    b2 = b1;
+    b1 = b0;
+  }
+  const double erfcx = muladd(t, b1, detail::kErfcxCheb[0] - b2) / (y + detail::kErfcxScale);
+
+  const double v = a * 16.0;  // h = floor(16 a) / 16, exactly, for a <= 40
+  double r = (v + detail::kMagic) - detail::kMagic;
+  r = r > v ? r - 1.0 : r;
+  const double h = r * 0.0625;
+  const double e = exp(-0.5 * (h * h)) * exp(-0.5 * ((a - h) * (a + h)));
+  const double p = 0.5 * e * erfcx;  // Phi(-a)
+  return x > 0.0 ? 1.0 - p : p;
 }
 
 }  // namespace mcr::math
