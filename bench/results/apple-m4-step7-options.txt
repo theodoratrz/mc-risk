@@ -1,0 +1,27 @@
+# Step 7, options in the portfolio. Apple M4, Apple Clang 21, Release -O3, one thread.
+#
+# Option kernel: mcr_bench --benchmark_filter=BM_SimulatePnl --benchmark_repetitions=5, medians.
+# BM_SimulatePnlOptions/N/M: N assets, M European options per asset (three months, strikes 90-110%).
+BM_SimulatePnl/1                0.735 ms        0.735 ms            5 items_per_second=136.114M/s
+BM_SimulatePnl/10                4.70 ms         4.70 ms            5 items_per_second=21.2955M/s
+BM_SimulatePnl/50                30.3 ms         30.3 ms            5 items_per_second=3.29662M/s
+BM_SimulatePnlOptions/1/0       0.740 ms        0.740 ms            5 items_per_second=135.215M/s
+BM_SimulatePnlOptions/10/0       4.73 ms         4.73 ms            5 items_per_second=21.1579M/s
+BM_SimulatePnlOptions/1/1        2.78 ms         2.78 ms            5 items_per_second=35.9565M/s
+BM_SimulatePnlOptions/10/1       24.8 ms         24.8 ms            5 items_per_second=4.02631M/s
+BM_SimulatePnlOptions/1/4        8.79 ms         8.79 ms            5 items_per_second=11.3738M/s
+BM_SimulatePnlOptions/10/4       85.1 ms         85.1 ms            5 items_per_second=1.17461M/s
+#
+# Each option adds about 20 ns per path (a log, two norm_cdf); books without options run as before.
+#
+# Short straddle (examples/option-book.job: 100 calls and 130 puts written at the money,
+# three months, vol 30%, 10 days), 200 runs of 100k paths each, error against
+# analytic::one_asset_book_tail_risk; time per run includes the mixture's pilot fit.
+confidence 0.99: exact VaR 599.4117 CVaR 767.9591
+  plain         RMS error VaR    5.452 (0.910%)  CVaR    7.808 (1.017%)  5.3 ms/run
+  single shift  RMS error VaR  106.831 (17.823%)  CVaR  107.767 (14.033%)  8.4 ms/run
+  mixture       RMS error VaR    0.905 (0.151%)  CVaR    0.601 (0.078%)  14.5 ms/run
+confidence 0.999: exact VaR 985.7440 CVaR 1144.6255
+  plain         RMS error VaR   16.475 (1.671%)  CVaR   22.105 (1.931%)  5.2 ms/run
+  single shift  RMS error VaR  116.105 (11.778%)  CVaR  127.722 (11.158%)  8.4 ms/run
+  mixture       RMS error VaR    0.983 (0.100%)  CVaR    0.610 (0.053%)  14.5 ms/run

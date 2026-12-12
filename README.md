@@ -12,7 +12,9 @@ whether to use FMA.
   antithetic sampling and a control variate: together 2.6x to 265x less compute
   for the same accuracy, depending on the option.
 - **Measures portfolio risk**: correlated multi-asset GBM, P&L of a long/short
-  book, VaR and CVaR, checked against exact lognormal closed forms. Large runs
+  book with European calls and puts on its assets, VaR and CVaR, checked
+  against exact values (lognormal closed forms, and quadrature for option
+  books). Large runs
   keep only the values near the tail: 100M paths in 27 MB instead of 775 MB,
   with the same bits.
 - **Runs fast**: batched, vectorised kernels with its own `log`/`exp`/`sincos`,
@@ -21,8 +23,9 @@ whether to use FMA.
 - **Samples the tail where it matters**: importance sampling makes VaR at 99.9%
   about 230x cheaper on a 10-asset book (CVaR 950x), and a fitted mixture of
   shifts handles books whose losses come from several directions (short
-  baskets, pair trades), where one shift gets 1x to 11x and the mixture 140x to
-  233x.
+  baskets, pair trades, short straddles), where one shift gets 1x to 11x and
+  the mixture 140x to 280x. On a short straddle one shift is 12% off; the
+  mixture places a shift on each side.
 - **Reproduces bit for bit**: every result is the same for any thread count,
   and golden tests pin the bits across CPUs and compilers.
 - **Splits across processes or machines**: a risk run cut into shards gives the
@@ -56,7 +59,12 @@ mcr::Matrix rho(2, 2);
 rho(0, 0) = rho(1, 1) = 1.0;
 rho(0, 1) = rho(1, 0) = 0.6;
 const mcr::CorrelatedGbm model({{100.0, 0.07, 0.25}, {80.0, 0.04, 0.35}}, rho, 10.0 / 252.0);
-const mcr::Portfolio book{{100.0, -50.0}};  // units per asset; negative = short
+mcr::Portfolio book{{100.0, -50.0}};  // units per asset; negative = short
+// Options on the assets, revalued with Black-Scholes at the horizon:
+// asset, call or put, strike, expiry in years, contracts (negative = written).
+book.options = {{0, mcr::OptionKind::call, 110.0, 0.25, -100.0},
+                {1, mcr::OptionKind::put, 75.0, 0.5, 40.0}};
+book.rate = 0.03;
 const double confidences[] = {0.99, 0.999};
 mcr::RiskOptions opt;
 opt.importance_sampling = true;  // and opt.shift_mixture = true for short-heavy books
@@ -68,7 +76,8 @@ for (const auto& t : report.tails)
 The same seed gives the same bits with any pool size or none.
 
 The same run from the command line, in one process or as shards (the job format
-is in `include/mcr/risk_io.hpp`; `examples/ten-assets.job` is one):
+is in `include/mcr/risk_io.hpp`; `examples/ten-assets.job` is one, and
+`examples/option-book.job` a short straddle):
 
 ```sh
 ./build/mcr_risk single examples/ten-assets.job
@@ -133,7 +142,14 @@ All four print the same report, numbers in hex as well as decimal.
   that use them vectorise. libm calls were about two thirds of the batched
   kernel's time. `sincos_2pi` reduces exactly (on `u`, before multiplying by
   2 pi), so it is right at multiples of pi where `sin(2 * pi * u)` is not. All
-  three are within 1 ulp of libm on the tested ranges.
+  three are within 1 ulp of libm on the tested ranges. `norm_cdf`, for
+  revaluing options, is `Phi(-|x|) = e^(-x^2/2) erfcx(|x|/sqrt 2) / 2`: a
+  degree-22 Chebyshev series for `erfcx` on a mapped variable (coefficients
+  fitted in high precision), and `e^(-x^2/2)` split in two exps so the square
+  is not rounded first. Relative error is under 7e-16 x (1 + x^2) in the lower
+  tail until the result goes subnormal (x = -37.5), absolute error under 4e-16
+  in the upper half;
+  no branches, so the option loop vectorises.
 - **Lane-parallel Welford** (`LaneMoments`): value k goes to lane k mod 8 and the
   lanes merge in order, which removes the serial divide chain of a single
   accumulator.
@@ -172,8 +188,24 @@ All four print the same report, numbers in hex as well as decimal.
   with one shard (see Reproducibility). If the pivot or a bracket misses, the
   run starts again in full. The default (`automatic`) bounds runs of 4M paths
   and more, where the extra 65536 sample paths cost under 2%.
+- **European options in the book** (`Portfolio::options`, `rate`): each option
+  is revalued at the horizon with Black-Scholes at the portfolio's rate and its
+  asset's own vol, `T - h` years before expiry, in sign form
+  `c (S Phi(c d1) - K e^(-r tau) Phi(c d2))` so calls and puts share one
+  branch-free expression; an option expiring at the horizon pays its intrinsic
+  value. Its P&L is the change from today's value. Everything that does not
+  depend on the price (log strike, discounted strike, `sigma sqrt(tau)`) is
+  worked out once per run. A book without options runs the linear kernel
+  alone, with the same bits as before. The importance-sampling shift uses the
+  book's delta at the expected horizon price, and the mixture's design-point
+  search starts both ways along each asset with options, since a written
+  straddle loses whichever way the asset moves.
 - **Exact risk ground truth** (`mcr/risk_analytic.hpp`): lognormal P&L mean and
-  covariance, single-asset VaR/CVaR for long and short positions, and the
+  covariance, single-asset VaR/CVaR for long and short positions, VaR/CVaR of
+  a one-asset book with options (the loss as a function of the normal `Z`,
+  priced with libm Black-Scholes; VaR by bisection on the normal mass of the
+  intervals where the loss exceeds it, CVaR by Gauss-Legendre quadrature over
+  them; it matches the closed form for a book without options to 1e-14), and the
   inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
   the importance-sampling shift is platform-independent).
 
@@ -496,11 +528,38 @@ so its shard files are 7.5x larger and the round trip through them costs
 cheaper than shards. Shards are there for fault isolation and for spreading
 a run over machines.
 
+### Options
+
+Each option adds about 20 ns per path (a log and two `norm_cdf`), one thread:
+
+| Assets | No options | 1 option per asset | 4 options per asset |
+|---|---|---|---|
+| 1 | 135M paths/s | 36M paths/s | 11.4M paths/s |
+| 10 | 21.2M paths/s | 4.0M paths/s | 1.2M paths/s |
+
+A short straddle (`examples/option-book.job`: 100 calls and 130 puts written
+at the money, three months, vol 30%, 10 days) loses whichever way the stock
+moves; at 99.9% its loss tail is 46% falls and 54% rises. RMS error over 200
+runs of 100k paths against the exact values, and time per run (the mixture's
+includes its pilot fit):
+
+| Confidence | Plain | Single shift | Mixture | Mixture efficiency over plain, VaR / CVaR |
+|---|---|---|---|---|
+| 99% VaR | 0.91% | 17.8% | 0.15% | 13x / 62x |
+| 99.9% VaR | 1.67% | 11.8% | 0.10% | 100x / 470x |
+| time per run | 5.2 ms | 8.4 ms | 14.5 ms | |
+
+The single shift follows the book's delta to one side and almost never samples
+the other, so it misses half of the tail and is worse than plain sampling.
+The mixture finds a design point on each side and puts a component on each.
+A 1:1 straddle's tail at 99.9% is 99% rises, because the lognormal makes rises
+larger, so one side would be enough there.
+
 Raw output, in `bench/results/`: `apple-m4-*.{txt,json}` for the M4
 (`same-session-step1` to `step3` for the single-thread table, `step2-threads`,
 `step3-simd`, `step4-variance-reduction`, `step4-risk-antithetic`,
-`step4-risk-importance`, `step4-risk-shift-mixture`, `step5-tail-memory` and
-`step6-shards`),
+`step4-risk-importance`, `step4-risk-shift-mixture`, `step5-tail-memory`,
+`step6-shards` and `step7-options`),
 and `apple-a18-pro-*` for the first step 1 run on the A18 Pro (`step1-risk`;
 `baseline` is an earlier run of its first three rows, within 5%).
 
@@ -561,7 +620,10 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   of how values are split into calls
 - `log`, `exp` and `sincos_2pi` within 2 ulp of libm over 2M points each (1 ulp
   observed), exact at quadrant points, correct at overflow, underflow,
-  subnormals, infinities and NaN
+  subnormals, infinities and NaN; `log` over 2^-1000 to 2^1000; `norm_cdf`
+  within 1.5e-15 of high-precision values from -37.5 to 3, within the bounds
+  above of libm's over 2M points, symmetric, and right at 0, the subnormal
+  tail, infinities and NaN
 - `tail_risks` equals `tail_risk` bit for bit: small and large samples, heavy
   ties, a pivot forced too low, with and without a pool
 - Variance reduction: every method within 4 SE of Black-Scholes (ATM, OTM call,
@@ -600,7 +662,7 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   back to keeping everything below 65536 paths, for a tail over a quarter of
   the values and with no confidences; `automatic` bounds from 4M paths on
 - Sharded runs: merged shards equal one `simulate_risk` call bit for bit for
-  plain, antithetic, importance-sampled and mixture runs, for 1, 2, 7 and one
+  plain, antithetic, importance-sampled, mixture and option-book runs, for 1, 2, 7 and one
   shard per chunk, given to the merge in shuffled order, with runs below the
   sample size, without confidences and with wide tails; a pivot or bracket
   forced to miss reports exactly the confidences it missed, and the widened
@@ -609,17 +671,32 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   shard ranges tile the run with sizes within one chunk
 - Shard files and jobs: files round-trip bit for bit; every truncation and
   flipped bits across the file are caught; a file for another job or plan is
-  refused; the fingerprint changes with the seed, one ulp of a position and a
-  widened plan; jobs write and read back exactly (including values with no
-  short decimal form); comments, hex floats and defaults; malformed jobs
-  rejected
-- `mcr_risk`: sharded runs print the single-process report for all four kinds
-  of run; a worker that crashes, hangs past the timeout, or writes a truncated
+  refused; the fingerprint changes with the seed, one ulp of a position, the
+  rate, an option's kind and a widened plan; jobs write and read back exactly
+  (including options and values with no short decimal form); comments, hex
+  floats and defaults; malformed jobs and options rejected
+- Options: today's value matches `bs::call` and `bs::put` to 1e-13 across
+  strikes and expiries; put-call parity; delta against a central difference;
+  intrinsic value at the horizon and at zero vol; the batch kernel matches the
+  one-path `portfolio_pnl` bit for bit on a three-asset book with calls, puts
+  and an option expiring at the horizon; an empty option list and any rate
+  leave a linear book's bits unchanged; bit-identical across thread counts,
+  plain and mixture; the option-book ground truth equals the lognormal closed
+  form without options; VaR and CVaR of a long call, a short put, a 1:1 and a
+  put-heavy short straddle and a covered call match the exact values (4M plain
+  paths, 1-2%; 400k mixture paths at 99.9% and 99.99%, 2%); the put-heavy
+  straddle has a design point on each side at the exact roots of the loss;
+  over 60 runs the mixture's VaR error is >10x smaller than the single
+  shift's; `loss_shift` follows the delta's sign; bad strikes, expiries before
+  the horizon, missing assets, NaN quantities and rates are rejected
+- `mcr_risk`: sharded runs print the single-process report for all five kinds
+  of run (including options); a worker that crashes, hangs past the timeout, or writes a truncated
   or corrupted file (twice) is retried and the report is unchanged; a shard
   that keeps failing ends the run with an error; shards run by hand merge in
   any order; a missing shard or one from another job is refused
 - Golden values: price, P&L moments, VaR and CVaR bits (plain,
-  importance-sampled at 99.9%, and a shift mixture on a short basket) recorded
+  importance-sampled at 99.9%, a shift mixture on a short basket, and a book
+  with calls, puts and a straddle, plain and mixture) recorded
   on ARM64 for both FMA settings,
   checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
@@ -645,6 +722,15 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   pool); it does not show in profiles.
 - Importance sampling sorts its 65k-value bracketing sample on one thread
   (about 3 ms).
+- Options are European, on one asset each, revalued with Black-Scholes at the
+  asset's own constant vol and one flat rate: no smile, no vol or rate
+  scenarios, no early exercise, no dividends. The exact ground truth covers
+  one-asset books only.
+- Importance sampling with a single shift is unreliable for books that lose
+  both ways (a short straddle: 12% off at 99.9%); use the mixture. The
+  mixture drops a loss direction worth under about 1% of the tail (the
+  design points' mass cut), so a direction just under that cut is reached
+  only by the defensive component, which costs variance but not bias.
 - A shift mixture has at most 16 shifted components, and every path evaluates
   all of them: books with many equally likely loss directions (a large short
   basket) get little from it. Shifts change only the mean, not the covariance,
@@ -662,6 +748,7 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
    blocks, then one streaming pass that keeps only the tail; same bits)
 6. Shard runner: done (plan, shards over chunk ranges, merge in chunk order;
    worker processes with retry; the same bits as one process)
-7. Options in the portfolio (European, revalued at the horizon): nonlinear
-   books such as short straddles, where the shift mixture matters most
+7. Options in the portfolio: done (European calls and puts revalued with
+   Black-Scholes at the horizon, own `norm_cdf`, exact ground truth for
+   one-asset option books; the mixture handles short straddles)
 8. Optional: CUDA backend (needs an NVIDIA machine to build and test)

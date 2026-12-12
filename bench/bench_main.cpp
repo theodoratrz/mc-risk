@@ -81,6 +81,32 @@ static void BM_SimulatePnl(benchmark::State& st) {
 }
 BENCHMARK(BM_SimulatePnl)->Arg(1)->Arg(10)->Arg(50)->Unit(benchmark::kMillisecond);
 
+// simulate_pnl with arg 1 European options per asset (alternating calls and
+// puts, strikes 90-110% of spot, three months), on arg 0 assets. Each option
+// costs a log, two norm_cdf (each an exp pair and a degree-22 Chebyshev sum)
+// and a few products per path.
+static void BM_SimulatePnlOptions(benchmark::State& st) {
+  const auto n_assets = static_cast<std::size_t>(st.range(0));
+  const auto per_asset = static_cast<std::size_t>(st.range(1));
+  constexpr std::uint64_t kPaths = 100'000;
+  const auto model = equicorrelated_model(n_assets);
+  mcr::Portfolio pf{std::vector<double>(n_assets, 1.0), {}, 0.03};
+  for (std::size_t k = 0; k < n_assets; ++k)
+    for (std::size_t j = 0; j < per_asset; ++j)
+      pf.options.push_back({k, j % 2 == 0 ? mcr::OptionKind::call : mcr::OptionKind::put,
+                            model.assets()[k].spot * (0.9 + 0.2 * static_cast<double>(j) /
+                                                                static_cast<double>(per_asset)),
+                            0.25, -1.0});
+  std::vector<double> pnl(kPaths);
+  for (auto _ : st) {
+    mcr::simulate_pnl(model, pf, 42, 0, kPaths, pnl);
+    benchmark::DoNotOptimize(pnl.data());
+    benchmark::ClobberMemory();
+  }
+  st.SetItemsProcessed(st.iterations() * static_cast<std::int64_t>(kPaths));  // paths/sec
+}
+BENCHMARK(BM_SimulatePnlOptions)->ArgsProduct({{1, 10}, {0, 1, 4}})->Unit(benchmark::kMillisecond);
+
 // VaR + CVaR at 99% over 10M P&L samples (nth_element + sorting the 100k tail).
 // The buffer is restored to path order before every iteration, outside the timer.
 static void BM_TailRisk(benchmark::State& st) {
