@@ -64,7 +64,8 @@ if(MCR_BUILD_TESTS)
     tests/test_fastmath.cpp
     tests/test_golden.cpp
     tests/test_variance_reduction.cpp
-    tests/test_importance_sampling.cpp)
+    tests/test_importance_sampling.cpp
+    tests/test_tail_memory.cpp)
   target_link_libraries(mcr_tests PRIVATE mcr mcr_options GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(mcr_tests)
