@@ -4,7 +4,7 @@
     python3 docs/plots/make_plots.py
 
 The numbers are the measured ones quoted in the README; each block says where
-it comes from (bench/results/apple-a18-pro-*.txt, or the replication studies
+it comes from (bench/results/apple-m4-*.txt, or the replication studies
 described in the README: independent runs of 20k paths, variance of the
 estimates across runs). Nothing here is simulated except the z-space
 illustration, which says so on the figure.
@@ -97,13 +97,13 @@ def grouped_bars(ax, t, groups, series, values, log_y=False, fmt="{:.1f}x", base
 
 
 # ----------------------------------------------------------------- speedups
-# Single thread, paths per second (README "Benchmarks"; step1-risk, step2-threads,
-# step3-simd result files).
+# Single thread, paths per second (README "Speed"; apple-m4-same-session-step1 to
+# step3 result files: each step built at its own commit, run back to back).
 STEPS = {
-    "GBM call": (27.6, 27.9, 121.0),
-    "P&L, 1 asset": (18.0, 27.1, 132.0),
-    "P&L, 10 assets": (4.09, 5.18, 20.9),
-    "P&L, 50 assets": (0.74, 0.91, 3.21),
+    "GBM call": (32.4, 30.5, 122.2),
+    "P&L, 1 asset": (29.1, 28.4, 129.9),
+    "P&L, 10 assets": (5.34, 5.32, 20.5),
+    "P&L, 50 assets": (0.966, 0.950, 3.20),
 }
 
 
@@ -113,13 +113,13 @@ def plot_speedup(mode):
     groups = list(STEPS)
     step2 = [v[1] / v[0] for v in STEPS.values()]
     step3 = [v[2] / v[0] for v in STEPS.values()]
-    grouped_bars(ax, t, groups, ["step 2: compiler upgrade", "step 3: batched SIMD kernels"],
+    grouped_bars(ax, t, groups, ["step 2: thread pool", "step 3: batched SIMD kernels"],
                  [step2, step3])
-    ax.set_ylim(0, 9.2)
+    ax.set_ylim(0, 5.6)
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}x"))
     ax.axhline(1.0, color=t["muted"], linewidth=0.8, linestyle=(0, (3, 3)))
     title(fig, t, "Single-thread throughput against the first version",
-          "Apple A18 Pro, one thread; step 1 = 1x")
+          "Apple M4, one thread, steps run back to back; step 1 = 1x")
     fig.subplots_adjust(left=0.07, right=0.99, top=0.8, bottom=0.1)
     save(fig, "speedup", mode)
 
@@ -153,7 +153,7 @@ def plot_threads(mode):
         ax.text(11.9, ax.get_ylim()[1] * 0.04, "efficiency cores", ha="right",
                 fontsize=8, color=t["muted"])
     axes[0].set_ylabel("M paths/s", fontsize=9, color=t["muted"])
-    title(fig, t, "Thread scaling", "Wall-clock throughput, Apple A18 Pro (4 performance + 6 efficiency cores)")
+    title(fig, t, "Thread scaling", "Wall-clock throughput, Apple M4 (4 performance + 6 efficiency cores)")
     fig.subplots_adjust(left=0.08, right=0.97, top=0.76, bottom=0.14, wspace=0.25)
     save(fig, "threads", mode)
 

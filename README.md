@@ -16,7 +16,7 @@ whether to use FMA.
   keep only the values near the tail: 100M paths in 27 MB instead of 775 MB,
   with the same bits.
 - **Runs fast**: batched, vectorised kernels with its own `log`/`exp`/`sincos`,
-  4.3x to 7.3x the single-thread speed of the first version; about 700M
+  3.3x to 4.5x the single-thread speed of the first version; about 700M
   option paths/s and 100M ten-asset risk paths/s on 10 cores.
 - **Samples the tail where it matters**: importance sampling makes VaR at 99.9%
   about 230x cheaper on a 10-asset book (CVaR 950x), and a fitted mixture of
@@ -28,7 +28,7 @@ whether to use FMA.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/speedup-dark.svg">
-  <img alt="Single-thread throughput against the first version: GBM call 4.4x, P&L 1 asset 7.3x, 10 assets 5.1x, 50 assets 4.3x" src="docs/img/speedup-light.svg">
+  <img alt="Single-thread throughput against the first version, same machine: step 2 (thread pool) about 1x; step 3 GBM call 3.8x, P&L 1 asset 4.5x, 10 assets 3.8x, 50 assets 3.3x" src="docs/img/speedup-light.svg">
 </picture>
 
 ## Usage
@@ -214,30 +214,40 @@ The same seed gives the same bits with any pool size or none.
 
 ## Results
 
-Release `-O3`, no `-march=native`, mean of 5 repetitions, Apple A18 Pro (Mac17,5).
+Release `-O3`, no `-march=native`, mean of 5 repetitions, on an Apple M4
+(4 performance + 6 efficiency cores) with Apple Clang 21, except where a table
+says otherwise.
 The figures are drawn from these tables by `docs/plots/make_plots.py`.
 
 ### Speed
 
 Single thread:
 
-| Benchmark | step 1, Apple Clang 17 | step 2, Apple Clang 21 | step 3 (batched, SIMD), Apple Clang 21 |
+| Benchmark | step 1 | step 2 (thread pool) | step 3 (batched, SIMD) |
 |---|---|---|---|
-| Philox4x32-10 block (latency-bound loop) | 7.0 ns | 7.2 ns | 6.8 ns |
-| Standard normal (`PhiloxRng::normal`) | 14.9 ns (68M/s) | 13.8 ns (73M/s) | 8.0 ns (125M/s) |
-| GBM call, 1M paths | 27.6M paths/s | 27.9M paths/s | 121M paths/s (4.3x) |
-| Correlated GBM P&L, 1 asset | 18.0M paths/s | 27.1M paths/s | 132M paths/s |
-| Correlated GBM P&L, 10 assets | 4.09M paths/s | 5.18M paths/s | 20.9M paths/s (4.0x) |
-| Correlated GBM P&L, 50 assets | 0.74M paths/s | 0.91M paths/s | 3.21M paths/s (3.5x) |
-| VaR + CVaR at 99%, 10M samples, full selection | 73 ms | 68 ms | 66 ms |
+| Philox4x32-10 block (latency-bound loop) | 6.7 ns | 6.8 ns | 6.9 ns |
+| Standard normal (`PhiloxRng::normal`) | 13.0 ns (77M/s) | 13.0 ns (77M/s) | 8.5 ns (122M/s, 1.6x) |
+| GBM call, 1M paths | 32.4M paths/s | 30.5M paths/s | 122M paths/s (3.8x) |
+| Correlated GBM P&L, 1 asset | 29.1M paths/s | 28.4M paths/s | 130M paths/s (4.5x) |
+| Correlated GBM P&L, 10 assets | 5.34M paths/s | 5.32M paths/s | 20.5M paths/s (3.8x) |
+| Correlated GBM P&L, 50 assets | 0.97M paths/s | 0.95M paths/s | 3.20M paths/s (3.3x) |
+| VaR + CVaR at 99%, 10M samples, full selection | 64 ms | 67 ms | 65 ms |
 | VaR + CVaR at 99%, 10M samples, `tail_risks` | | | 7.8 ms (8.5x) |
 
-The ratios in the step 3 column are against step 2 (same compiler). Between
-steps 1 and 2 the multi-asset code did not change; that 1.3-1.5x is the compiler
-upgrade. A 2-vCPU cloud VM with GCC 13 ran the first three rows of step 1 at
+Each step was built at its own commit and the three ran back to back, so they
+share machine, compiler and conditions; the step 3 ratios are against step 1.
+Step 2 added the thread pool and left the single-thread kernels alone, so it
+runs at step 1's speed (the GBM call about 6% slower). The `tail_risks` row is
+from the step 3 run (`step3-simd`), against that run's full selection.
+
+Step 1 was first measured on an Apple A18 Pro (2 performance + 4 efficiency
+cores) with Apple Clang 17: 7.0 ns, 14.9 ns, 27.6M, 18.0M, 4.09M and 0.74M paths/s, and
+73 ms. A 2-vCPU cloud VM with GCC 13 ran the first three rows of step 1 at
 ~13 ns, ~31 ns and ~13.6M paths/s.
 
-How step 3 got there, single-asset pricer, measured at each stage:
+How step 3 got there, single-asset pricer, measured at each stage while it was
+built (an earlier session, so its starting point is a little below the table
+above):
 
 | Change | GBM call, 1 thread | Why |
 |---|---|---|
@@ -438,11 +448,12 @@ therefore about 30x smaller (10x with importance sampling), not independent of
 the path count; past a few billion paths, shards (roadmap step 6) are the
 answer.
 
-Raw output: `bench/results/apple-a18-pro-*.{txt,json}`: `step1-risk` (Clang 17;
-`baseline` is an earlier run of its first three rows, within 5%),
-`step2-threads`, `step3-simd`, `step4-variance-reduction`,
-`step4-risk-antithetic`, `step4-risk-importance`,
-`step4-risk-shift-mixture` and `step5-tail-memory`.
+Raw output, in `bench/results/`: `apple-m4-*.{txt,json}` for the M4
+(`same-session-step1` to `step3` for the single-thread table, `step2-threads`,
+`step3-simd`, `step4-variance-reduction`, `step4-risk-antithetic`,
+`step4-risk-importance`, `step4-risk-shift-mixture` and `step5-tail-memory`),
+and `apple-a18-pro-*` for the first step 1 run on the A18 Pro (`step1-risk`;
+`baseline` is an earlier run of its first three rows, within 5%).
 
 ## Build and test
 

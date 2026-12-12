@@ -1,0 +1,42 @@
+Unable to determine clock rate from sysctl: hw.cpufrequency: No such file or directory
+This does not affect benchmark measurements, only the metadata output.
+***WARNING*** Failed to set thread affinity. Estimated CPU frequency may be incorrect.
+2026-12-12T00:35:18+00:00
+Running ./build/mcr_bench
+Run on (10 X 24 MHz CPU s)
+CPU Caches:
+  L1 Data 64 KiB
+  L1 Instruction 128 KiB
+  L2 Unified 4096 KiB (x10)
+Load Average: 2.37, 3.05, 3.32
+-----------------------------------------------------------------------------------------
+Benchmark                               Time             CPU   Iterations UserCounters...
+-----------------------------------------------------------------------------------------
+BM_PhiloxBlock_mean                  6.80 ns         6.79 ns            5 bytes_per_second=2.19385Gi/s items_per_second=147.227M/s
+BM_PhiloxBlock_median                6.80 ns         6.79 ns            5 bytes_per_second=2.19403Gi/s items_per_second=147.239M/s
+BM_PhiloxBlock_stddev               0.019 ns        0.019 ns            5 bytes_per_second=6.32607Mi/s items_per_second=414.585k/s
+BM_PhiloxBlock_cv                    0.28 %          0.28 %             5 bytes_per_second=0.28% items_per_second=0.28%
+BM_Normal_mean                       13.0 ns         13.0 ns            5 items_per_second=76.7545M/s
+BM_Normal_median                     13.0 ns         13.0 ns            5 items_per_second=76.7524M/s
+BM_Normal_stddev                    0.033 ns        0.033 ns            5 items_per_second=195.125k/s
+BM_Normal_cv                         0.25 %          0.25 %             5 items_per_second=0.25%
+BM_GbmCallPaths/1000000_mean     32852230 ns     32804645 ns            5 items_per_second=30.4849M/s
+BM_GbmCallPaths/1000000_median   32761941 ns     32749955 ns            5 items_per_second=30.5344M/s
+BM_GbmCallPaths/1000000_stddev     274506 ns       246116 ns            5 items_per_second=228.554k/s
+BM_GbmCallPaths/1000000_cv           0.84 %          0.75 %             5 items_per_second=0.75%
+BM_SimulatePnl/1_mean                3.53 ms         3.53 ms            5 items_per_second=28.372M/s
+BM_SimulatePnl/1_median              3.51 ms         3.51 ms            5 items_per_second=28.4955M/s
+BM_SimulatePnl/1_stddev             0.073 ms        0.062 ms            5 items_per_second=489.754k/s
+BM_SimulatePnl/1_cv                  2.08 %          1.76 %             5 items_per_second=1.73%
+BM_SimulatePnl/10_mean               18.8 ms         18.8 ms            5 items_per_second=5.31581M/s
+BM_SimulatePnl/10_median             18.8 ms         18.8 ms            5 items_per_second=5.31363M/s
+BM_SimulatePnl/10_stddev            0.091 ms        0.085 ms            5 items_per_second=24.032k/s
+BM_SimulatePnl/10_cv                 0.48 %          0.45 %             5 items_per_second=0.45%
+BM_SimulatePnl/50_mean                106 ms          105 ms            5 items_per_second=950.494k/s
+BM_SimulatePnl/50_median              105 ms          105 ms            5 items_per_second=956.11k/s
+BM_SimulatePnl/50_stddev             2.04 ms         1.48 ms            5 items_per_second=13.2787k/s
+BM_SimulatePnl/50_cv                 1.93 %          1.40 %             5 items_per_second=1.40%
+BM_TailRisk/10000000_mean            66.8 ms         65.8 ms            5 items_per_second=151.985M/s
+BM_TailRisk/10000000_median          65.0 ms         64.8 ms            5 items_per_second=154.316M/s
+BM_TailRisk/10000000_stddev          2.85 ms         1.66 ms            5 items_per_second=3.78683M/s
+BM_TailRisk/10000000_cv              4.27 %          2.52 %             5 items_per_second=2.49%

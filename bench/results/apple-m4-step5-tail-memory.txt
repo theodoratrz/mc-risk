@@ -1,4 +1,4 @@
-# mcr_tail_memory, Apple A18 Pro (Mac17,5), 10 threads, Release -O3; best of 3 runs by time
+# mcr_tail_memory, Apple M4, 10 threads, Apple Clang 21, Release -O3; best of 3 runs by time
 full    plain      n=10000000 time=0.098s peak=79.5MB kept=10000000 var99=53.239988812614882 cvar999=76.738504443501881
 bounded plain      n=10000000 time=0.092s peak=5.5MB kept=131990 var99=53.239988812614882 cvar999=76.738504443501881
 full    antithetic n=10000000 time=0.067s peak=79.6MB kept=10000000 var99=53.235574479272259 cvar999=76.709660346381057
