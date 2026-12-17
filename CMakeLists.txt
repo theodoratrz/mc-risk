@@ -69,6 +69,9 @@ target_link_libraries(mcr_cli PRIVATE mcr mcr_options)
 add_executable(mcr_risk src/mcr_risk.cpp)
 target_link_libraries(mcr_risk PRIVATE mcr mcr_options)
 
+add_executable(mcr_calibrate src/mcr_calibrate.cpp)
+target_link_libraries(mcr_calibrate PRIVATE mcr mcr_options)
+
 include(FetchContent)
 
 if(MCR_BUILD_TESTS)
@@ -98,13 +101,28 @@ if(MCR_BUILD_TESTS)
     tests/test_delta_normal.cpp
     tests/test_returns.cpp
     tests/test_openmp.cpp
+    tests/test_price_csv.cpp
     tests/test_risk_cli.cpp)
   target_link_libraries(mcr_tests PRIVATE mcr mcr_options GTest::gtest_main)
   # test_risk_cli runs the mcr_risk program
   add_dependencies(mcr_tests mcr_risk)
   target_compile_definitions(mcr_tests PRIVATE MCR_RISK_BIN="$<TARGET_FILE:mcr_risk>")
+  target_compile_definitions(mcr_tests PRIVATE MCR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   include(GoogleTest)
   gtest_discover_tests(mcr_tests)
+
+  # The committed FX snapshot: its checksum, and the example end to end (no network).
+  add_test(NAME FxSnapshot.Sha256
+           COMMAND ${CMAKE_COMMAND}
+                   -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/data/fx/h10_daily_2021-12-01_2026-11-30.csv
+                   -DEXPECTED=d80b6983195f0b6a3c8225ed8a1d1ffe653252c25bef52f61f94ff99221424a7
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_sha256.cmake)
+  add_test(NAME FxSnapshot.CalibrateAndRun
+           COMMAND ${CMAKE_COMMAND} -DCALIBRATE=$<TARGET_FILE:mcr_calibrate>
+                   -DRISK=$<TARGET_FILE:mcr_risk> -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                   -DOUT=${CMAKE_CURRENT_BINARY_DIR}
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/fx_example.cmake)
+  add_dependencies(mcr_tests mcr_calibrate)
 endif()
 
 if(MCR_BUILD_BENCH)

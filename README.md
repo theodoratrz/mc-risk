@@ -588,6 +588,59 @@ shift fits it well. With 50 symmetric directions the 16-component cap covers
 a third of them. On long books one shift already fits, and the mixture only
 adds its cost. So it is an option, not the default.
 
+### Real data: an FX book
+
+The engine calibrated to real prices, offline. `data/fx/` holds daily
+exchange rates of seven currencies against the U.S. dollar (EUR, GBP, JPY,
+CHF, CAD, AUD, SEK; 1 December 2021 to 30 November 2026, 1,249 dates) from the
+Federal Reserve Board's H.10 release. Source: Board of Governors of the Federal
+Reserve System (US), *H.10 Foreign Exchange Rates*,
+https://www.federalreserve.gov/releases/h10/, fetched 17 December 2026; public
+domain per the Board's website disclaimer, which also gives no warranty of
+accuracy. The snapshot is committed with its SHA-256
+(`d80b6983...221424a7`, checked by the tests), so nothing is downloaded;
+`data/fx/fetch_h10.py` rebuilds it but may stop working after March 2027,
+when the Board retires its data download packages (`data/fx/README.md`).
+This is an FX book, not equities: a U.S. investor long USD 1M of each currency.
+
+```sh
+./build/mcr_calibrate data/fx/h10_daily_2021-12-01_2026-11-30.csv \
+    --per-usd JPY,CHF,CAD,SEK --job examples/fx-book.job   # report on stdout
+./build/mcr_risk single examples/fx-book.job               # 10-day VaR/CVaR, 10M paths
+```
+
+`mcr_calibrate` estimates vols and correlations from the daily log returns
+with `calibrate_gbm` and writes the job; the drift is set to zero because five
+years pin it down only to about +-3% to +-5% a year (one standard error).
+Annualised vols come out at 6.0% (CAD) to 11.3% (SEK), correlations at 0.31
+(JPY-CAD) to 0.82 (EUR-SEK). Output in
+`bench/results/apple-m4-fx-calibration.txt` and `apple-m4-fx-book-risk.txt`.
+
+**The model's normality assumption does not hold for these returns.** Every
+currency's daily log returns reject normality by Jarque-Bera (p below 1e-19),
+with excess kurtosis 1.2 (SEK) to 4.0 (JPY), and more large moves than a
+normal gives:
+
+| | EUR | GBP | JPY | CHF | CAD | AUD | SEK | normal |
+|---|---|---|---|---|---|---|---|---|
+| Excess kurtosis | 1.46 | 3.14 | 3.98 | 3.41 | 1.69 | 3.34 | 1.16 | 0 |
+| Days beyond 3 s.d. (of 1,248) | 14 | 17 | 25 | 16 | 10 | 9 | 12 | 3.4 |
+| Days beyond 4 s.d. | 1 | 6 | 5 | 3 | 2 | 2 | 3 | 0.08 |
+
+One-day VaR / CVaR of the book in USD, three ways:
+
+| Confidence | Engine, calibrated GBM (4M paths) | Delta-normal | Historical simulation (same returns) |
+|---|---|---|---|
+| 95% | 52,306 / 65,519 | 52,419 / 65,735 | 50,660 / 66,815 (63 worst days) |
+| 99% | 73,892 / 84,488 | 74,137 / 84,936 | 79,849 / 88,611 (13 worst days) |
+
+At 95% the three agree within 4% (VaR) and 2% (CVaR). At 99% historical
+simulation gives an 8% higher VaR and 5% higher CVaR than the GBM model,
+consistent with the fat tails above; it rests on the 13 worst days of five
+years, so that gap is itself uncertain, and nothing here backtests either
+model. The 10-day job gives VaR 231,228 at 99% and 304,810 at 99.9%
+(10M paths), under the same GBM assumptions.
+
 ### Covariance recovery
 
 <picture>
