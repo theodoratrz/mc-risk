@@ -4,3 +4,5 @@ compile_commands.json
 __pycache__/
 .venv/
 .ipynb_checkpoints/
+python/mcrisk/_core*.so
+*.egg-info/

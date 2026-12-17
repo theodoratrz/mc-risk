@@ -16,6 +16,7 @@ option(MCR_NATIVE "Compile with -march=native" OFF)
 option(MCR_SANITIZE "Enable ASan+UBSan (use TSan via MCR_TSAN)" OFF)
 option(MCR_TSAN "Enable ThreadSanitizer (exclusive with MCR_SANITIZE)" OFF)
 option(MCR_OPENMP "Build the OpenMP backend of mcr::ThreadPool" OFF)
+option(MCR_PYTHON "Build the mcrisk Python module (pybind11)" OFF)
 
 # Header-only core library
 add_library(mcr INTERFACE)
@@ -71,6 +72,27 @@ target_link_libraries(mcr_risk PRIVATE mcr mcr_options)
 
 add_executable(mcr_calibrate src/mcr_calibrate.cpp)
 target_link_libraries(mcr_calibrate PRIVATE mcr mcr_options)
+
+if(MCR_PYTHON)
+  # pip install . builds this through scikit-build-core (pyproject.toml), which
+  # puts pybind11 on CMAKE_PREFIX_PATH. By hand, ask the interpreter for it.
+  find_package(Python 3.9 REQUIRED COMPONENTS Interpreter Development.Module)
+  if(NOT pybind11_DIR)
+    execute_process(COMMAND ${Python_EXECUTABLE} -m pybind11 --cmakedir
+                    OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  endif()
+  find_package(pybind11 CONFIG REQUIRED)
+  pybind11_add_module(_core python/src/bindings.cpp)
+  target_link_libraries(_core PRIVATE mcr mcr_options)
+  if(SKBUILD)
+    install(TARGETS _core LIBRARY DESTINATION mcrisk)
+  else()
+    # Built by hand: put _core next to the package sources so that
+    # PYTHONPATH=python finds it.
+    set_target_properties(_core PROPERTIES LIBRARY_OUTPUT_DIRECTORY
+                          ${CMAKE_CURRENT_SOURCE_DIR}/python/mcrisk)
+  endif()
+endif()
 
 include(FetchContent)
 

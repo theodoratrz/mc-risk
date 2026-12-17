@@ -89,6 +89,21 @@ is in `include/mcr/risk_io.hpp`; `examples/ten-assets.job` is one, and
 
 All four print the same report, numbers in hex as well as decimal.
 
+**Python.** `pip install .` builds a small module, `mcrisk`, with three
+functions: `calibrate_gbm`, `simulate_risk` and `delta_normal_tail_risk`
+(arrays in, dicts of arrays out; see `python/README.md`).
+[`notebooks/fx_var.ipynb`](notebooks/fx_var.ipynb) uses them on the FX data
+below and reproduces the C++ run of `examples/fx-book.job` bit for bit.
+
+```python
+import mcrisk
+r = mcrisk.simulate_risk(spots=[100.0, 80.0], drifts=[0.07, 0.04], vols=[0.25, 0.35],
+                         correlation=[[1, 0.6], [0.6, 1]], horizon=10 / 252,
+                         positions=[100.0, -50.0], paths=2_000_000, seed=42,
+                         confidences=[0.99, 0.999])
+r["var"], r["cvar"]
+```
+
 ## Design
 
 ### Reproducibility
@@ -769,8 +784,15 @@ covers the std::thread backend only: OpenMP runtimes as packaged (Homebrew
 libomp, libgomp) are not built for TSan, which then reports false races
 across the region's closing barrier.
 CI builds and tests with GCC and Clang in Release, under ASan+UBSan and under
-TSan, plus GCC with `-march=native` for the FMA path on x86
+TSan, plus GCC with `-march=native` for the FMA path on x86, and builds the
+Python module with `pip install .` and runs its tests
 (`.github/workflows/ci.yml`).
+
+The Python module: `pip install .` (scikit-build-core runs this CMake with
+`MCR_PYTHON=ON`; add `-C cmake.define.MCR_OPENMP=ON` for the OpenMP backend),
+then `python -m unittest discover -s python/tests` from outside the source
+tree. Configuring with `-DMCR_PYTHON=ON` by hand needs pybind11 installed and
+puts the module in `python/mcrisk/`.
 
 Regenerating the figures needs matplotlib (`python3 -m pip install matplotlib
 numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`,

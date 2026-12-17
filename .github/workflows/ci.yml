@@ -105,3 +105,18 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  python:
+    name: Python bindings
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and install (pip install .)
+        run: python -m pip install .
+      - name: Test
+        # From outside the source tree, so that the installed package is used.
+        working-directory: /tmp
+        run: python -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
