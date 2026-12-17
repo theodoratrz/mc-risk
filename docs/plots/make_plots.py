@@ -12,7 +12,8 @@ Inputs (MACHINE = apple-m4 by default, --machine to change):
     MACHINE-step4-variance-reduction.json  pricer time and standard error
   CSV from mcr_studies (one row per independent run of 20k paths):
     MACHINE-study-importance.csv, MACHINE-study-mixture.csv,
-    MACHINE-study-antithetic.csv (--summary only), MACHINE-study-covariance.csv
+    MACHINE-study-antithetic.csv (--summary only), MACHINE-study-covariance.csv,
+    MACHINE-study-convergence.csv, MACHINE-study-delta-normal.csv
   and, for the efficiency figures in --summary, the times in
     MACHINE-step4-risk-importance.json, MACHINE-step4-risk-shift-mixture.json
 The only thing simulated here is the z-space illustration, which says so on
@@ -427,6 +428,12 @@ def plot_zspace(mode):
     save(fig, "z-space", mode)
 
 
+# ----------------------------------------------------------------- validation
+def rows(name):
+    with open(RESULTS / f"{MACHINE}-study-{name}.csv", newline="") as f:
+        return list(csv.DictReader(f))
+
+
 def loglog_axes(ax, t, xlabel, ylabel):
     style(ax, t)
     ax.set_xscale("log")
@@ -448,9 +455,75 @@ def line(ax, t, slot, xs, ys, label, dashed=False, marker=True, dy=0, at=-1):
                 fontsize=8.5, color=t["muted"] if slot is None else t["text"])
 
 
-def rows(name):
-    with open(RESULTS / f"{MACHINE}-study-{name}.csv", newline="") as f:
-        return list(csv.DictReader(f))
+def load_convergence():
+    """Relative RMS error against the closed form, by (case, method): (paths, rmse)."""
+    sq = defaultdict(list)
+    for r in rows("convergence"):
+        e, x = float(r["estimate"]), float(r["exact"])
+        sq[(r["case"], r["method"], int(r["paths"]))].append(((e - x) / x) ** 2)
+    out = defaultdict(list)
+    for (case, method, n), v in sorted(sq.items(), key=lambda kv: kv[0][2]):
+        out[(case, method)].append((n, sqrt(mean(v))))
+    return out
+
+
+def plot_convergence(mode):
+    t = THEMES[mode]
+    data = load_convergence()
+    fig, axes = figure(t, 7.6, 3.5, ncols=2)
+    panels = [
+        ("ATM call against Black-Scholes",
+         [(0, ("ATM call", "plain"), "plain", 0),
+          (1, ("ATM call", "antithetic+cv"), "antithetic + CV", 0)]),
+        ("One asset, 99%, against the exact lognormal",
+         [(0, ("VaR 99%", "plain"), "VaR, plain", 6), (0, ("CVaR 99%", "plain"), "CVaR, plain", -6),
+          (1, ("VaR 99%", "importance"), "VaR, IS", 4), (1, ("CVaR 99%", "importance"), "CVaR, IS", -4)]),
+    ]
+    for ax, (name, series) in zip(axes, panels):
+        loglog_axes(ax, t, "paths", "relative RMS error")
+        for slot, key, label, dy in series:
+            xs, ys = zip(*data[key])
+            line(ax, t, slot, xs, ys, label, dy=dy)
+        # 1/sqrt(N) through the first plain point, labelled above its middle
+        x0, y0 = data[series[0][1]][0]
+        xs = [x0 * 4 ** k for k in range(len(data[series[0][1]]))]
+        line(ax, t, None, xs, [y0 * sqrt(x0 / x) for x in xs], "1/sqrt(N)", dashed=True,
+             marker=False, at=len(xs) // 2)
+        ax.set_title(name, loc="left", fontsize=9.5, color=t["text"])
+        ax.set_xlim(None, xs[-1] * 30)
+    title(fig, t, "Convergence to closed forms",
+          "RMS of (estimate - exact) / exact over 100 independent runs per path count")
+    fig.subplots_adjust(left=0.09, right=0.98, top=0.76, bottom=0.14, wspace=0.3)
+    save(fig, "convergence", mode)
+
+
+def load_delta_normal():
+    out = defaultdict(list)
+    for r in rows("delta-normal"):
+        c = float(r["confidence"])
+        out[c].append((float(r["horizon_days"]), float(r["var"]) / float(r["dn_var"]) - 1.0,
+                       float(r["cvar"]) / float(r["dn_cvar"]) - 1.0))
+    return out
+
+
+def plot_delta_normal(mode):
+    t = THEMES[mode]
+    data = load_delta_normal()
+    fig, (ax,) = figure(t, 7.2, 3.6)
+    loglog_axes(ax, t, "horizon (trading days)", "|engine / delta-normal - 1|")
+    for slot, c in enumerate(sorted(data)):
+        pts = sorted(data[c])
+        line(ax, t, slot, [p[0] for p in pts], [abs(p[1]) for p in pts], f"VaR {c:.1%}")
+    pts = sorted(data[0.99])
+    xs = [pts[2][0], pts[-1][0]]
+    line(ax, t, None, xs, [abs(pts[2][1]) * sqrt(x / xs[0]) for x in xs], "sqrt(h)", dashed=True,
+         marker=False, dy=-4)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:.2%}"))
+    ax.set_xlim(None, 150)
+    title(fig, t, "Engine VaR against the delta-normal closed form",
+          "10-asset long/short book, 4M paths per point; below 0.1 day the gap is Monte Carlo noise")
+    fig.subplots_adjust(left=0.11, right=0.97, top=0.8, bottom=0.14)
+    save(fig, "delta-normal", mode)
 
 
 def load_covariance():
@@ -518,6 +591,22 @@ def summary():
         print(f"  {b}: " + ", ".join(
             f"{sqrt(variance([x[i] for x in p]) / variance([x[i] for x in a])):.3g}x"
             for i in range(3)))
+    print("Convergence: fitted slope of log RMS error on log paths, error at the largest count,"
+          " and the mean error there in standard errors of the mean:")
+    est = defaultdict(list)
+    for r in rows("convergence"):
+        est[(r["case"], r["method"], int(r["paths"]))].append(
+            (float(r["estimate"]) - float(r["exact"])) / float(r["exact"]))
+    for key, pts in load_convergence().items():
+        xs, ys = np.log([p[0] for p in pts]), np.log([p[1] for p in pts])
+        slope = np.polyfit(xs, ys, 1)[0]
+        e = est[(*key, pts[-1][0])]
+        bias = mean(e) / sqrt(variance(e) / len(e))
+        print(f"  {key[0]}, {key[1]}: slope {slope:.3f}, {pts[-1][1]:.2e} at {pts[-1][0]:,} paths, "
+              f"mean error {bias:+.1f} SE")
+    print("Delta-normal: engine / closed form - 1 (VaR, CVaR) by horizon in days:")
+    for c, pts in sorted(load_delta_normal().items()):
+        print(f"  {c:.1%}: " + ", ".join(f"{d:g}d {v:+.2%}/{cv:+.2%}" for d, v, cv in sorted(pts)))
     print("Shift mixture, variance ratio against plain, single / mixture:")
     runs = study("mixture")
     for b in MIXTURE_BOOKS:
@@ -553,5 +642,7 @@ if __name__ == "__main__":
         plot_importance(m)
         plot_mixture(m)
         plot_zspace(m)
+        plot_convergence(m)
+        plot_delta_normal(m)
         plot_covariance(m)
     print("wrote", sorted(p.name for p in OUT.glob("*.svg")))

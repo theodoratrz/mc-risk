@@ -302,6 +302,45 @@ tables quote what `make_plots.py --summary` derives from the same files.
 `bench/run_studies.sh` reruns every study (fixed seeds, about 20 s here) and
 redraws the figures.
 
+### Validation against closed forms
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/convergence-dark.svg">
+  <img alt="Relative RMS error against paths on log axes, for the ATM call against Black-Scholes and for one asset's 99% VaR and CVaR against the exact lognormal values; every line falls as 1/sqrt(N), and variance reduction shifts it down" src="docs/img/convergence-light.svg">
+</picture>
+
+100 independent runs at each path count from 1,024 to 4M (`study-convergence`),
+error relative to the exact value. Every estimator converges at the Monte Carlo
+rate: fitted slopes of log error on log paths are -0.49 to -0.51 (theory
+-0.5), and at 4M paths the mean error of every estimator is within 1.6
+standard errors of zero, so none shows a bias at this resolution.
+
+| Estimate | Exact value | Relative RMS error at 4M paths | Slope |
+|---|---|---|---|
+| ATM call, plain | Black-Scholes | 6.7e-4 | -0.494 |
+| ATM call, antithetic + control variate | Black-Scholes | 1.2e-4 | -0.492 |
+| VaR 99%, plain | lognormal closed form | 7.2e-4 | -0.513 |
+| CVaR 99%, plain | lognormal closed form | 7.6e-4 | -0.507 |
+| VaR 99%, importance sampled | lognormal closed form | 1.2e-4 | -0.509 |
+| CVaR 99%, importance sampled | lognormal closed form | 7.2e-5 | -0.495 |
+
+The call is S0 = K = 100, r = 5%, vol 20%, T = 1; the risk book is long 100
+units of one asset (vol 30%, drift 8%) over 10 days.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/delta-normal-dark.svg">
+  <img alt="Gap between the engine's VaR and the delta-normal closed form against horizon on log axes: it falls like sqrt(h) from 6-9% at 30 days to 0.2-0.3% at 0.1 day, then sits at Monte Carlo noise" src="docs/img/delta-normal-light.svg">
+</picture>
+
+For a multi-asset book there is no closed form for the lognormal engine, but
+there is one for its short-horizon limit: the delta-normal VaR
+(`study-delta-normal`, 10-asset long/short book, 4M paths per horizon). The
+engine's 99% VaR is 6.3% below it at 30 days, 1.2% at 1 day and 0.2% at 0.1
+day, the `O(sigma sqrt(h))` gap the lognormal's skew predicts, and within
+0.11% (Monte Carlo noise) at 0.01 and 0.03 day. Gaussian data has an exact
+answer too: on synthetic Gaussian returns the empirical VaR and CVaR match
+`gaussian_tail_risk` within 4 standard errors (tested, see below).
+
 ### Speed
 
 Single thread:

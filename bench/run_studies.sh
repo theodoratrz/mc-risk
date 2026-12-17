@@ -16,7 +16,7 @@ out="$root/bench/results"
 python=${PYTHON:-python3}
 
 cmake --build "$build" --target mcr_studies -j
-for s in importance mixture antithetic covariance; do
+for s in importance mixture antithetic convergence delta-normal covariance; do
   echo "study $s"
   "$build/mcr_studies" "$s" > "$out/$machine-study-$s.csv"
 done

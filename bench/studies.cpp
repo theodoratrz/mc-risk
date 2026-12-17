@@ -6,6 +6,8 @@
 //   mcr_studies importance   > bench/results/<machine>-study-importance.csv
 //   mcr_studies antithetic   > bench/results/<machine>-study-antithetic.csv
 //   mcr_studies mixture      > bench/results/<machine>-study-mixture.csv
+//   mcr_studies convergence  > bench/results/<machine>-study-convergence.csv
+//   mcr_studies delta-normal > bench/results/<machine>-study-delta-normal.csv
 //   mcr_studies covariance   > bench/results/<machine>-study-covariance.csv
 //
 // Every run has a fixed seed, so a study reproduces bit for bit on any machine
@@ -19,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "mcr/black_scholes.hpp"
+#include "mcr/gbm.hpp"
 #include "mcr/linalg.hpp"
 #include "mcr/multi_gbm.hpp"
 #include "mcr/returns.hpp"
@@ -177,6 +181,76 @@ int mixture(mcr::ThreadPool& pool) {
   return 0;
 }
 
+// Error against a closed form as the path count grows: the GBM call against
+// Black-Scholes (plain, and antithetic + control variate), and one asset's VaR
+// and CVaR at 99% against the exact lognormal values (plain, and importance
+// sampled). 100 independent runs at each count, from 2^10 to 2^22 paths.
+int convergence(mcr::ThreadPool& pool) {
+  std::printf("study,case,method,paths,run,estimate,exact\n");
+  constexpr int kReps = 100;
+  const mcr::bs::Params p{100.0, 100.0, 0.05, 0.20, 1.0};
+  const double call = mcr::bs::call(p);
+  const mcr::Asset a{100.0, 0.08, 0.30};
+  const double h = 10.0 / 252.0;
+  const mcr::CorrelatedGbm one({a}, mcr::Matrix::identity(1), h);
+  const mcr::Portfolio pf{{100.0}};
+  const auto exact = mcr::analytic::single_asset_tail_risk(a, 100.0, h, 0.99);
+  const double conf[] = {0.99};
+  std::uint64_t seed = 1;
+  for (int e = 10; e <= 22; e += 2) {
+    const std::uint64_t n = std::uint64_t{1} << e;
+    for (int k = 0; k < kReps; ++k, ++seed) {
+      for (int vr = 0; vr < 2; ++vr) {
+        const auto r = mcr::price_gbm(p, mcr::CallPayoff{p.strike}, n, seed, &pool,
+                                      {.antithetic = vr == 1, .control_variate = vr == 1});
+        std::printf("convergence,ATM call,%s,%llu,%d,%.17g,%.17g\n", vr ? "antithetic+cv" : "plain",
+                    static_cast<unsigned long long>(n), k, r.price, call);
+      }
+      for (int is = 0; is < 2; ++is) {
+        mcr::RiskOptions opt;
+        opt.importance_sampling = is == 1;
+        const auto r = mcr::simulate_risk(one, pf, n, seed, conf, &pool, opt);
+        const char* m = is ? "importance" : "plain";
+        const auto u = static_cast<unsigned long long>(n);
+        std::printf("convergence,VaR 99%%,%s,%llu,%d,%.17g,%.17g\n", m, u, k, r.tails[0].var,
+                    exact.var);
+        std::printf("convergence,CVaR 99%%,%s,%llu,%d,%.17g,%.17g\n", m, u, k, r.tails[0].cvar,
+                    exact.cvar);
+      }
+    }
+  }
+  return 0;
+}
+
+// The 10-asset long/short book's VaR and CVaR from the engine (4M paths)
+// against the delta-normal closed form, for horizons from 0.01 to 30 days.
+int delta_normal(mcr::ThreadPool& pool) {
+  std::printf("study,horizon_days,confidence,paths,var,cvar,dn_var,dn_cvar\n");
+  const auto b = importance_books()[1];
+  std::vector<mcr::Asset> assets;
+  for (std::size_t i = 0; i < 10; ++i) {
+    const auto d = static_cast<double>(i);
+    assets.push_back({50.0 + 10.0 * d, 0.02 + 0.01 * d, 0.15 + 0.03 * d});
+  }
+  mcr::Matrix rho(10, 10);
+  for (std::size_t i = 0; i < 10; ++i)
+    for (std::size_t j = 0; j < 10; ++j) rho(i, j) = i == j ? 1.0 : 0.3;
+  const double conf[] = {0.99, 0.999};
+  constexpr std::uint64_t n = 4'000'000;
+  for (double days : {0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0}) {
+    const double h = days / 252.0;
+    const mcr::CorrelatedGbm model(assets, rho, h);
+    const auto r = mcr::simulate_risk(model, b.pf, n, 7, conf, &pool);
+    for (std::size_t k = 0; k < 2; ++k) {
+      const auto dn = mcr::analytic::delta_normal_tail_risk(assets, rho, b.pf, h, conf[k]);
+      std::printf("delta-normal,%g,%g,%llu,%.17g,%.17g,%.17g,%.17g\n", days, conf[k],
+                  static_cast<unsigned long long>(n), r.tails[k].var, r.tails[k].cvar, dn.var,
+                  dn.cvar);
+    }
+  }
+  return 0;
+}
+
 // Covariance recovery: synthetic daily returns of five assets with a known
 // covariance, the sample covariance's relative Frobenius error and the largest
 // correlation and vol errors, for 50 independent series at each length.
@@ -230,8 +304,10 @@ int main(int argc, char** argv) {
   if (which == "importance") return importance(pool);
   if (which == "mixture") return mixture(pool);
   if (which == "antithetic") return antithetic(pool);
+  if (which == "convergence") return convergence(pool);
+  if (which == "delta-normal") return delta_normal(pool);
   if (which == "covariance") return covariance(pool);
-  std::fprintf(stderr, "usage: %s importance|mixture|antithetic|covariance\n",
+  std::fprintf(stderr, "usage: %s importance|mixture|antithetic|convergence|delta-normal|covariance\n",
                argv[0]);
   return 2;
 }
