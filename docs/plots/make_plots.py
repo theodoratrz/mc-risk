@@ -12,7 +12,7 @@ Inputs (MACHINE = apple-m4 by default, --machine to change):
     MACHINE-step4-variance-reduction.json  pricer time and standard error
   CSV from mcr_studies (one row per independent run of 20k paths):
     MACHINE-study-importance.csv, MACHINE-study-mixture.csv,
-    MACHINE-study-antithetic.csv (--summary only)
+    MACHINE-study-antithetic.csv (--summary only), MACHINE-study-covariance.csv
   and, for the efficiency figures in --summary, the times in
     MACHINE-step4-risk-importance.json, MACHINE-step4-risk-shift-mixture.json
 The only thing simulated here is the z-space illustration, which says so on
@@ -427,9 +427,64 @@ def plot_zspace(mode):
     save(fig, "z-space", mode)
 
 
+def loglog_axes(ax, t, xlabel, ylabel):
+    style(ax, t)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.grid(axis="x", color=t["grid"], linewidth=0.8)
+    ax.set_xlabel(xlabel, fontsize=9, color=t["muted"])
+    ax.set_ylabel(ylabel, fontsize=9, color=t["muted"])
+
+
+def line(ax, t, slot, xs, ys, label, dashed=False, marker=True, dy=0, at=-1):
+    """A series with its name at point `at` (default the end), nudged dy points."""
+    ax.plot(xs, ys, color=t["muted"] if slot is None else t["series"][slot],
+            linewidth=1.2 if dashed else 2, linestyle=(0, (4, 3)) if dashed else "-",
+            marker="o" if marker else None, markersize=5, markeredgecolor=t["surface"],
+            markeredgewidth=1.5)
+    end = at == -1  # otherwise above and right of point `at`: clear of a falling line
+    ax.annotate(label, (xs[at], ys[at]), xytext=(6, dy) if end else (8, 8),
+                textcoords="offset points", ha="left", va="center" if end else "bottom",
+                fontsize=8.5, color=t["muted"] if slot is None else t["text"])
+
+
 def rows(name):
     with open(RESULTS / f"{MACHINE}-study-{name}.csv", newline="") as f:
         return list(csv.DictReader(f))
+
+
+def load_covariance():
+    by = defaultdict(list)
+    exp_ = {}
+    for r in rows("covariance"):
+        n = int(r["observations"])
+        by[n].append((float(r["frobenius_rel"]), float(r["max_corr_abs"])))
+        exp_[n] = float(r["expected_frobenius_rel"])
+    ns = sorted(by)
+    return ns, by, exp_
+
+
+def plot_covariance(mode):
+    t = THEMES[mode]
+    ns, by, expected = load_covariance()
+    fig, (ax,) = figure(t, 7.2, 3.6)
+    loglog_axes(ax, t, "observations", "error")
+    cov = [np.median([v[0] for v in by[n]]) for n in ns]
+    lo = [np.percentile([v[0] for v in by[n]], 10) for n in ns]
+    hi = [np.percentile([v[0] for v in by[n]], 90) for n in ns]
+    ax.fill_between(ns, lo, hi, color=t["series"][0], alpha=0.15, linewidth=0)
+    line(ax, t, 0, ns, cov, "covariance\n(relative Frobenius)", dy=10)
+    line(ax, t, 1, ns, [np.median([v[1] for v in by[n]]) for n in ns],
+         "largest correlation\nerror", dy=-10)
+    line(ax, t, None, ns, [expected[n] for n in ns], "theory: sqrt(E||S - Sigma||^2) / ||Sigma||",
+         dashed=True, marker=False, at=len(ns) // 2)
+    ax.set_ylim(4e-4, None)
+    ax.set_xlim(None, ns[-1] * 20)
+    title(fig, t, "Covariance estimator recovers the true matrix",
+          "Five synthetic assets with known covariance; median of 50 series per length "
+          "(band: 10th-90th percentile)")
+    fig.subplots_adjust(left=0.09, right=0.97, top=0.8, bottom=0.14)
+    save(fig, "covariance", mode)
 
 
 def summary():
@@ -498,4 +553,5 @@ if __name__ == "__main__":
         plot_importance(m)
         plot_mixture(m)
         plot_zspace(m)
+        plot_covariance(m)
     print("wrote", sorted(p.name for p in OUT.glob("*.svg")))

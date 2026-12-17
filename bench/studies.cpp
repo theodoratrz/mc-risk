@@ -3,21 +3,25 @@
 // ratios and figures are computed from these rows by docs/plots/make_plots.py,
 // so nothing in a figure is typed in by hand.
 //
-//   mcr_studies importance > bench/results/<machine>-study-importance.csv
+//   mcr_studies importance   > bench/results/<machine>-study-importance.csv
 //   mcr_studies antithetic   > bench/results/<machine>-study-antithetic.csv
-//   mcr_studies mixture    > bench/results/<machine>-study-mixture.csv
+//   mcr_studies mixture      > bench/results/<machine>-study-mixture.csv
+//   mcr_studies covariance   > bench/results/<machine>-study-covariance.csv
 //
 // Every run has a fixed seed, so a study reproduces bit for bit on any machine
 // with the same FMA setting. The thread pool only changes the speed.
 
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "mcr/linalg.hpp"
 #include "mcr/multi_gbm.hpp"
+#include "mcr/returns.hpp"
 #include "mcr/risk.hpp"
 #include "mcr/risk_analytic.hpp"
 #include "mcr/thread_pool.hpp"
@@ -173,6 +177,51 @@ int mixture(mcr::ThreadPool& pool) {
   return 0;
 }
 
+// Covariance recovery: synthetic daily returns of five assets with a known
+// covariance, the sample covariance's relative Frobenius error and the largest
+// correlation and vol errors, for 50 independent series at each length.
+int covariance(mcr::ThreadPool& pool) {
+  std::printf("study,observations,run,frobenius_rel,max_corr_abs,max_vol_rel,expected_frobenius_rel\n");
+  const std::vector<double> mean{0.0004, -0.0002, 0.0, 0.0003, 0.0001};
+  const std::vector<double> vols{0.01, 0.015, 0.02, 0.025, 0.03};
+  const double r[5][5] = {{1.0, 0.7, 0.3, -0.2, 0.1},
+                          {0.7, 1.0, 0.4, -0.1, 0.2},
+                          {0.3, 0.4, 1.0, 0.0, 0.5},
+                          {-0.2, -0.1, 0.0, 1.0, 0.3},
+                          {0.1, 0.2, 0.5, 0.3, 1.0}};
+  mcr::Matrix corr(5, 5);
+  for (std::size_t i = 0; i < 5; ++i)
+    for (std::size_t j = 0; j < 5; ++j) corr(i, j) = r[i][j];
+  const auto cov = mcr::covariance_from(vols, corr);
+  double norm2 = 0.0, k2 = 0.0;
+  for (std::size_t i = 0; i < 5; ++i)
+    for (std::size_t j = 0; j < 5; ++j) {
+      norm2 += cov(i, j) * cov(i, j);
+      k2 += cov(i, j) * cov(i, j) + cov(i, i) * cov(j, j);
+    }
+  std::uint64_t seed = 1;
+  for (std::uint64_t t : {100ull, 300ull, 1'000ull, 3'000ull, 10'000ull, 30'000ull, 100'000ull,
+                          300'000ull, 1'000'000ull})
+    for (int k = 0; k < 50; ++k, ++seed) {
+      const auto est = mcr::estimate_covariance(mcr::synthetic_returns(mean, cov, t, seed, &pool),
+                                                &pool);
+      const auto s = est.covariance();
+      const auto c = mcr::correlation_from_covariance(s);
+      double d2 = 0.0, max_corr = 0.0, max_vol = 0.0;
+      for (std::size_t i = 0; i < 5; ++i) {
+        max_vol = std::max(max_vol, std::abs(std::sqrt(s(i, i)) / vols[i] - 1.0));
+        for (std::size_t j = 0; j < 5; ++j) {
+          d2 += (s(i, j) - cov(i, j)) * (s(i, j) - cov(i, j));
+          max_corr = std::max(max_corr, std::abs(c(i, j) - corr(i, j)));
+        }
+      }
+      std::printf("covariance,%llu,%d,%.17g,%.17g,%.17g,%.17g\n", static_cast<unsigned long long>(t),
+                  k, std::sqrt(d2 / norm2), max_corr, max_vol,
+                  std::sqrt(k2 / norm2 / static_cast<double>(t - 1)));
+    }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -181,6 +230,8 @@ int main(int argc, char** argv) {
   if (which == "importance") return importance(pool);
   if (which == "mixture") return mixture(pool);
   if (which == "antithetic") return antithetic(pool);
-  std::fprintf(stderr, "usage: %s importance|mixture|antithetic\n", argv[0]);
+  if (which == "covariance") return covariance(pool);
+  std::fprintf(stderr, "usage: %s importance|mixture|antithetic|covariance\n",
+               argv[0]);
   return 2;
 }

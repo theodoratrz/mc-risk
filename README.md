@@ -215,6 +215,15 @@ All four print the same report, numbers in hex as well as decimal.
   `s^2 = w^T Sigma w h`). It is exact for a P&L linear in normal returns; for
   the engine's lognormal prices it is the short-horizon limit, and the engine
   is tested to converge to it.
+- **Return series** (`mcr/returns.hpp`): `synthetic_returns` draws rows from
+  `N(mu, Sigma)` (row `t` is `mu + L z_t` with `z_t` from Philox stream `t`), so
+  tests and studies have data with a known answer and need nothing
+  downloaded. `CovarianceAccumulator` is the multivariate Welford update with a
+  parallel merge, accumulating the upper triangle so the covariance is exactly
+  symmetric; `estimate_covariance` runs it over the fixed chunks, so both are
+  bit-identical for any thread count. `calibrate_gbm` turns a price history
+  into the engine's inputs: per-asset vol and drift from log returns, the
+  correlation matrix, and the last price as spot.
 
 ### Variance reduction
 
@@ -499,6 +508,21 @@ shift fits it well. With 50 symmetric directions the 16-component cap covers
 a third of them. On long books one shift already fits, and the mixture only
 adds its cost. So it is an option, not the default.
 
+### Covariance recovery
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/covariance-dark.svg">
+  <img alt="Covariance estimator error against observations on log axes: the relative Frobenius error falls from 0.19 at 100 rows to 0.0017 at 1M, on the theoretical 1/sqrt(T) line" src="docs/img/covariance-light.svg">
+</picture>
+
+Five synthetic assets (daily vols 1% to 3%, correlations -0.2 to 0.7), 50
+independent series at each length (`study-covariance`). The median relative
+Frobenius error `||S - Sigma|| / ||Sigma||` falls from 0.19 at 100 rows to
+0.0017 at 1M, and its RMS over the 50 series is within 8% of the Gaussian
+theory `sqrt(sum_ij (Sigma_ij^2 + Sigma_ii Sigma_jj) / (T - 1)) / ||Sigma||` at
+every length. The largest correlation error follows the same `1/sqrt(T)` line:
+0.046 at 1,000 rows (about four years of daily data), 0.0016 at 1M.
+
 ### Tail memory
 
 Peak resident memory and wall time of one `simulate_risk` call
@@ -730,6 +754,17 @@ which reads only `bench/results/`. To rerun the studies as well:
   converges to it as the horizon shrinks: the gap falls more than 2.5x for
   each tenfold cut in `h` (3.9% at 10 days, 1.2% at 1 day, 0.2% at 0.1 day)
   and is within 0.5% at 0.01 day
+- Return series: the covariance accumulator matches a two-pass computation and
+  is exactly symmetric, and a merge matches sequential adds; synthetic returns
+  are bit-identical with no pool and 1, 2, 3 and 8 threads, and a shorter
+  series is a prefix of a longer one; at 200k rows every covariance entry is
+  within 4.5 of its sampling standard deviations,
+  `sqrt((Sigma_ij^2 + Sigma_ii Sigma_jj) / (T - 1))`, of the truth; the
+  relative Frobenius error times `sqrt(T)` stays within 0.4 to 1.8 of its
+  expected value from 1k to 1M rows; a linear book on 2M Gaussian rows has
+  VaR and CVaR within 4 standard errors of `gaussian_tail_risk` at 95%, 99%
+  and 99.9%; `calibrate_gbm` recovers vols, drifts and correlations of a
+  simulated GBM within 4 standard errors, and its output is a valid model
 
 ## Known limitations
 

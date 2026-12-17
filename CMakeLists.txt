@@ -72,6 +72,7 @@ if(MCR_BUILD_TESTS)
     tests/test_shard.cpp
     tests/test_options.cpp
     tests/test_delta_normal.cpp
+    tests/test_returns.cpp
     tests/test_risk_cli.cpp)
   target_link_libraries(mcr_tests PRIVATE mcr mcr_options GTest::gtest_main)
   # test_risk_cli runs the mcr_risk program
