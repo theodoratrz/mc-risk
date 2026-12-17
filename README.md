@@ -565,19 +565,24 @@ and `apple-a18-pro-*` for the first step 1 run on the A18 Pro (`step1-risk`;
 
 ## Build and test
 
+Needs CMake 3.20+ and a C++20 compiler (GCC 12+, Clang 15+ or Apple Clang 15+).
+The first configure downloads GoogleTest and Google Benchmark. The commands
+use CMake's default generator (Make); add `-G Ninja` to any configure line if
+you have Ninja.
+
 ```sh
-cmake -S . -B build -G Ninja
-cmake --build build
-./build/mcr_tests
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build          # or ./build/mcr_tests
 ./build/mcr_cli                 # prices an ATM call/put, prints MC vs Black-Scholes
 ./build/mcr_bench
 ./build/mcr_tail_memory bounded plain 100000000   # peak memory of one risk run
 ./build/mcr_risk run examples/ten-assets.job --shards 10   # sharded risk run
 # sanitizers
-cmake -S . -B build-asan -G Ninja -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
-cmake -S . -B build-tsan -G Ninja -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
+cmake -S . -B build-asan -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
+cmake -S . -B build-tsan -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
 # the unfused muladd path on FMA hardware (what baseline x86-64 runs)
-cmake -S . -B build-nofma -G Ninja -DCMAKE_CXX_FLAGS=-DMCR_NO_FMA -DMCR_BUILD_BENCH=OFF
+cmake -S . -B build-nofma -DCMAKE_CXX_FLAGS=-DMCR_NO_FMA -DMCR_BUILD_BENCH=OFF
 ```
 
 ASan built by Apple Clang 17 hangs at startup on macOS 26 (in the runtime, before
