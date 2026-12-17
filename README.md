@@ -414,6 +414,41 @@ cores. In step 2 the risk report's serial part (zero-filling the 16 MB P&L
 buffer and a full `nth_element`) held it to 5.2x; step 3 leaves the buffer
 uninitialised for the workers to fill and filters the tail in parallel.
 
+### Scaling: std::thread pool and OpenMP
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/scaling-dark.svg">
+  <img alt="Strong scaling on an Apple M4, std::thread pool and OpenMP on top of each other: speedup 3.5-3.7x on the 4 performance cores (87-91% efficiency), 5.0-5.3x on all 10 cores (49-53%)" src="docs/img/scaling-light.svg">
+</picture>
+
+Strong scaling, fixed work: the GBM call over 10M paths and the 10-asset risk
+report over 2M paths, 1 to 10 threads, median of 10 runs each, speedup over
+the serial path with no pool (`bench/run_scaling.sh`, raw times in
+`bench/results/apple-m4-scaling.csv`). Apple M4 (4 performance + 6 efficiency
+cores), macOS 26.5, Apple Clang 21 with Homebrew libomp, at commit 2f1f7c1;
+the machine was not idle (1-minute load 3.3 from other applications before
+the run).
+
+| Threads | GBM call, pool | GBM call, OpenMP | Risk report, pool | Risk report, OpenMP |
+|---|---|---|---|---|
+| 1 | 0.98x (98%) | 0.99x (99%) | 1.00x (100%) | 1.00x (100%) |
+| 2 | 1.92x (96%) | 1.92x (96%) | 1.93x (96%) | 1.93x (97%) |
+| 4 | 3.65x (91%) | 3.65x (91%) | 3.48x (87%) | 3.48x (87%) |
+| 8 | 4.98x (62%) | 4.96x (62%) | 4.60x (58%) | 4.53x (57%) |
+| 10 | 5.24x (52%) | 5.29x (53%) | 5.03x (50%) | 4.94x (49%) |
+
+Speedup (parallel efficiency = speedup / threads). The two backends are within
+2% of each other at every count: both hand the same fixed chunks to threads
+dynamically, and the work per chunk dominates. Efficiency holds at 87-91% up to
+four threads and falls after, because threads 5 to 10 land on efficiency
+cores, not because the work stops dividing. Every run printed the same result
+bits, whatever the backend or thread count.
+
+**On a cluster.** `bench/slurm/scaling.sbatch` builds with OpenMP, runs the
+tests on the node and then the same benchmark up to `--cpus-per-task` threads
+with `OMP_PROC_BIND=close OMP_PLACES=cores`. It is untested on a cluster:
+there are no cluster results here.
+
 ### Variance reduction in the pricer
 
 <picture>

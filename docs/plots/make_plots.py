@@ -14,6 +14,7 @@ Inputs (MACHINE = apple-m4 by default, --machine to change):
     MACHINE-study-importance.csv, MACHINE-study-mixture.csv,
     MACHINE-study-antithetic.csv (--summary only), MACHINE-study-covariance.csv,
     MACHINE-study-convergence.csv, MACHINE-study-delta-normal.csv
+  CSV from bench/run_scaling.sh: MACHINE-scaling.csv
   and, for the efficiency figures in --summary, the times in
     MACHINE-step4-risk-importance.json, MACHINE-step4-risk-shift-mixture.json
 The only thing simulated here is the z-space illustration, which says so on
@@ -560,6 +561,83 @@ def plot_covariance(mode):
     save(fig, "covariance", mode)
 
 
+# ----------------------------------------------------------------- scaling
+SCALING_WORKLOADS = {"gbm-call": "GBM call, 10M paths", "risk-10": "Risk report, 10 assets, 2M paths"}
+
+
+def load_scaling():
+    """Median wall time per (workload, backend, threads), and the file's '#' header."""
+    path = RESULTS / f"{MACHINE}-scaling.csv"
+    lines = path.read_text().splitlines()
+    meta = [l[2:] for l in lines if l.startswith("# ")]
+    times = defaultdict(list)
+    for r in csv.DictReader(l for l in lines if not l.startswith("#")):
+        times[(r["workload"], r["backend"], int(r["threads"]))].append(float(r["seconds"]))
+    return {k: float(np.median(v)) for k, v in times.items()}, meta
+
+
+def scaling_table():
+    med, meta = load_scaling()
+    out = {}
+    for w in SCALING_WORKLOADS:
+        base = med[(w, "serial", 0)]
+        for b in ("threads", "openmp"):
+            pts = sorted((t, base / s) for (ww, bb, t), s in med.items() if ww == w and bb == b)
+            out[(w, b)] = [(t, sp, sp / t) for t, sp in pts]
+    return out, meta
+
+
+def plot_scaling(mode):
+    t = THEMES[mode]
+    table, meta = scaling_table()
+    fig, axs = plt.subplots(2, 2, figsize=(7.6, 6.2), squeeze=False)
+    fig.patch.set_facecolor(t["surface"])
+    names = {"threads": "std::thread pool", "openmp": "OpenMP"}
+    for col, (w, wname) in enumerate(SCALING_WORKLOADS.items()):
+        for row, (k, label) in enumerate(((1, "speedup over serial"), (2, "parallel efficiency"))):
+            ax = axs[row][col]
+            style(ax, t)
+            pts_all = []
+            for slot, b in enumerate(("threads", "openmp")):
+                pts = table.get((w, b), [])
+                if not pts:
+                    continue
+                xs = [p[0] for p in pts]
+                ys = [p[k] for p in pts]
+                pts_all += xs
+                ax.plot(xs, ys, color=t["series"][slot], linewidth=2, marker="o", markersize=4.5,
+                        markeredgecolor=t["surface"], markeredgewidth=1.2, label=names[b])
+            n = max(pts_all)
+            ideal = list(range(1, n + 1))
+            ax.plot(ideal, ideal if k == 1 else [1.0] * n, color=t["muted"], linewidth=1.2,
+                    linestyle=(0, (4, 3)))
+            ax.annotate("ideal", (n, n if k == 1 else 1.0), xytext=(-2, 4 if k == 1 else -10),
+                        textcoords="offset points", ha="right", fontsize=8, color=t["muted"])
+            ax.axvspan(4.5, n + 0.5, color=t["grid"], alpha=0.5, linewidth=0)
+            ax.set_xlim(0.5, n + 0.5)
+            ax.set_xticks(ideal)
+            ax.set_ylim(0, n + 0.5 if k == 1 else 1.15)
+            if k == 2:
+                ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
+                ax.set_xlabel("threads", fontsize=9, color=t["muted"])
+                ax.text(n + 0.3, 0.06, "efficiency cores", ha="right", fontsize=8, color=t["muted"])
+            else:
+                ax.set_title(wname, loc="left", fontsize=10, color=t["text"])
+            if col == 0:
+                ax.set_ylabel(label, fontsize=9, color=t["muted"])
+    leg = axs[0][0].legend(frameon=False, fontsize=9, loc="upper left")
+    for text in leg.get_texts():
+        text.set_color(t["text"])
+    machine = next((m for m in meta if m.startswith("machine:")), "machine: ?")[9:]
+    machine = ", ".join(machine.split(", ")[:2])  # CPU and cores
+    compiler = next((m for m in meta if m.startswith("compiler:")), "compiler: ?")[10:]
+    compiler = compiler.split(" (")[0]
+    title(fig, t, "Strong scaling: std::thread pool and OpenMP",
+          f"Median of 10 runs, speedup over the serial path (no pool)\n{machine}; {compiler}")
+    fig.subplots_adjust(left=0.09, right=0.98, top=0.8, bottom=0.08, wspace=0.18, hspace=0.22)
+    save(fig, "scaling", mode)
+
+
 def summary():
     """The derived numbers the README quotes, for copying into its tables."""
     print("Single thread, M paths/s (step 1, 2, 3):")
@@ -607,6 +685,10 @@ def summary():
     print("Delta-normal: engine / closed form - 1 (VaR, CVaR) by horizon in days:")
     for c, pts in sorted(load_delta_normal().items()):
         print(f"  {c:.1%}: " + ", ".join(f"{d:g}d {v:+.2%}/{cv:+.2%}" for d, v, cv in sorted(pts)))
+    table, meta = scaling_table()
+    print("Scaling (" + "; ".join(meta) + "):")
+    for (w, b), pts in table.items():
+        print(f"  {w} {b}: " + ", ".join(f"{n}: {sp:.2f}x {eff:.0%}" for n, sp, eff in pts))
     print("Shift mixture, variance ratio against plain, single / mixture:")
     runs = study("mixture")
     for b in MIXTURE_BOOKS:
@@ -645,4 +727,5 @@ if __name__ == "__main__":
         plot_convergence(m)
         plot_delta_normal(m)
         plot_covariance(m)
+        plot_scaling(m)
     print("wrote", sorted(p.name for p in OUT.glob("*.svg")))
