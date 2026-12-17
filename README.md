@@ -156,7 +156,13 @@ All four print the same report, numbers in hex as well as decimal.
 - **Thread pool** (`mcr/thread_pool.hpp`): fixed size, one blocking
   `parallel_for`; the caller works too, tasks are handed out from an atomic
   counter, the first task exception is rethrown on the caller, and a nested call
-  runs inline instead of deadlocking.
+  runs inline instead of deadlocking. `ThreadPool(n, ThreadPool::Backend::openmp)`
+  (built with `MCR_OPENMP`) keeps the same rules on an OpenMP parallel region:
+  `num_threads(n)` per region rather than the global setting, so pools of
+  different sizes do not interfere; no OpenMP reductions, since every chunk
+  still writes its own slot and the slots merge in chunk order; exceptions
+  caught inside the region and the first rethrown after it. Results are the
+  same bits on both backends (tested).
 - **Concept-constrained payoffs** (`mcr::Payoff`) with no virtual calls in the loop.
 
 ### Models and risk measures
@@ -661,10 +667,19 @@ cmake -S . -B build-asan -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
 cmake -S . -B build-tsan -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
 # the unfused muladd path on FMA hardware (what baseline x86-64 runs)
 cmake -S . -B build-nofma -DCMAKE_CXX_FLAGS=-DMCR_NO_FMA -DMCR_BUILD_BENCH=OFF
+# the OpenMP backend of the thread pool (see below)
+cmake -S . -B build-omp -DMCR_OPENMP=ON
 ```
 
+**OpenMP.** `-DMCR_OPENMP=ON` adds `ThreadPool::Backend::openmp`. GCC and
+Clang on Linux need nothing else. Apple Clang has no OpenMP runtime: run
+`brew install libomp` once, and CMake finds it (`brew --prefix libomp`).
+
 ASan built by Apple Clang 17 hangs at startup on macOS 26 (in the runtime, before
-`main`), so the ASan runs happen on Linux. TSan works on macOS (Apple Clang 21).
+`main`), so the ASan runs happen on Linux. TSan works on macOS (Apple Clang 21). TSan
+covers the std::thread backend only: OpenMP runtimes as packaged (Homebrew
+libomp, libgomp) are not built for TSan, which then reports false races
+across the region's closing barrier.
 CI builds and tests with GCC and Clang in Release, under ASan+UBSan and under
 TSan, plus GCC with `-march=native` for the FMA path on x86
 (`.github/workflows/ci.yml`).
@@ -779,6 +794,15 @@ which reads only `bench/results/`. To rerun the studies as well:
   or corrupted file (twice) is retried and the report is unchanged; a shard
   that keeps failing ends the run with an error; shards run by hand merge in
   any order; a missing shard or one from another job is refused
+- OpenMP backend (in an `MCR_OPENMP` build): every task runs exactly once for
+  1 to 8 threads; pools of 2 and 6 used in turn each stay within their own
+  size; the first exception is rethrown and the pool is reused; nested calls
+  from either backend into either backend run inline on the calling thread;
+  `price_gbm` (plain, and antithetic with a control variate) and
+  `simulate_risk` (plain and importance-sampled VaR, CVaR and moments) give the
+  same bits as the std::thread pool and as no pool, for 1, 2, 3, 4 and 8
+  threads. Without `MCR_OPENMP`, asking for the backend throws an error that
+  names the CMake option
 - Golden values: price, P&L moments, VaR and CVaR bits (plain,
   importance-sampled at 99.9%, a shift mixture on a short basket, and a book
   with calls, puts and a straddle, plain and mixture) recorded

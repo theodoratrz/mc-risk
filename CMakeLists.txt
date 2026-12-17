@@ -15,6 +15,7 @@ option(MCR_BUILD_BENCH "Build benchmarks" ON)
 option(MCR_NATIVE "Compile with -march=native" OFF)
 option(MCR_SANITIZE "Enable ASan+UBSan (use TSan via MCR_TSAN)" OFF)
 option(MCR_TSAN "Enable ThreadSanitizer (exclusive with MCR_SANITIZE)" OFF)
+option(MCR_OPENMP "Build the OpenMP backend of mcr::ThreadPool" OFF)
 
 # Header-only core library
 add_library(mcr INTERFACE)
@@ -25,6 +26,29 @@ target_compile_features(mcr INTERFACE cxx_std_20)
 # or not by the source (math::muladd), not by the compiler per site. See
 # mcr/fastmath.hpp.
 target_compile_options(mcr INTERFACE -ffp-contract=off)
+
+if(MCR_OPENMP)
+  # Apple Clang ships no OpenMP runtime; Homebrew's libomp is keg-only, so
+  # FindOpenMP cannot see it unaided. Point it there (brew install libomp).
+  # GCC and LLVM Clang on Linux need none of this.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND NOT OpenMP_CXX_FLAGS)
+    find_program(MCR_BREW brew)
+    if(MCR_BREW)
+      execute_process(COMMAND ${MCR_BREW} --prefix libomp OUTPUT_VARIABLE MCR_LIBOMP_PREFIX
+                      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+    if(MCR_LIBOMP_PREFIX AND EXISTS "${MCR_LIBOMP_PREFIX}/include/omp.h")
+      set(OpenMP_CXX_FLAGS "-Xclang -fopenmp -I${MCR_LIBOMP_PREFIX}/include" CACHE STRING "")
+      set(OpenMP_CXX_LIB_NAMES omp CACHE STRING "")
+      set(OpenMP_omp_LIBRARY "${MCR_LIBOMP_PREFIX}/lib/libomp.dylib" CACHE FILEPATH "")
+    else()
+      message(FATAL_ERROR "MCR_OPENMP with Apple Clang needs libomp: brew install libomp")
+    endif()
+  endif()
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  target_link_libraries(mcr INTERFACE OpenMP::OpenMP_CXX)
+  target_compile_definitions(mcr INTERFACE MCR_OPENMP)
+endif()
 
 add_library(mcr_options INTERFACE)
 target_compile_options(mcr_options INTERFACE -Wall -Wextra -Wpedantic -Wshadow -Wconversion)
@@ -73,6 +97,7 @@ if(MCR_BUILD_TESTS)
     tests/test_options.cpp
     tests/test_delta_normal.cpp
     tests/test_returns.cpp
+    tests/test_openmp.cpp
     tests/test_risk_cli.cpp)
   target_link_libraries(mcr_tests PRIVATE mcr mcr_options GTest::gtest_main)
   # test_risk_cli runs the mcr_risk program
@@ -96,6 +121,9 @@ if(MCR_BUILD_BENCH)
 
   add_executable(mcr_tail_memory bench/tail_memory.cpp)
   target_link_libraries(mcr_tail_memory PRIVATE mcr mcr_options)
+
+  add_executable(mcr_scaling bench/scaling.cpp)
+  target_link_libraries(mcr_scaling PRIVATE mcr mcr_options)
 
   add_executable(mcr_studies bench/studies.cpp)
   target_link_libraries(mcr_studies PRIVATE mcr mcr_options)
