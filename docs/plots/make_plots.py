@@ -1,17 +1,31 @@
-"""Figures for the README, as light and dark SVGs in docs/img.
+"""Figures for the README, as light and dark SVGs in docs/img, drawn from the
+raw output in bench/results and nothing else.
 
     python3 -m pip install matplotlib numpy
-    python3 docs/plots/make_plots.py
+    python3 docs/plots/make_plots.py            # every figure
+    python3 docs/plots/make_plots.py --summary  # also print the derived numbers
 
-The numbers are the measured ones quoted in the README; each block says where
-it comes from (bench/results/apple-m4-*.txt, or the replication studies
-described in the README: independent runs of 20k paths, variance of the
-estimates across runs). Nothing here is simulated except the z-space
-illustration, which says so on the figure.
+Inputs (MACHINE = apple-m4 by default, --machine to change):
+  Google Benchmark JSON from mcr_bench (--benchmark_repetitions=5, means):
+    MACHINE-same-session-step{1,2,3}.json  single-thread speed per step
+    MACHINE-step2-threads.json, MACHINE-step3-simd.json  thread scaling
+    MACHINE-step4-variance-reduction.json  pricer time and standard error
+  CSV from mcr_studies (one row per independent run of 20k paths):
+    MACHINE-study-importance.csv, MACHINE-study-mixture.csv,
+    MACHINE-study-antithetic.csv (--summary only)
+  and, for the efficiency figures in --summary, the times in
+    MACHINE-step4-risk-importance.json, MACHINE-step4-risk-shift-mixture.json
+The only thing simulated here is the z-space illustration, which says so on
+the figure; its loss threshold is the mixture study's 99.9% VaR.
 """
 
+import argparse
+import csv
+import json
+from collections import defaultdict
 from math import exp, log, sqrt
 from pathlib import Path
+from statistics import mean, variance
 
 import matplotlib
 
@@ -20,7 +34,33 @@ matplotlib.rcParams["svg.hashsalt"] = "mc-risk"  # stable element ids: reruns gi
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-OUT = Path(__file__).resolve().parents[1] / "img"
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "docs" / "img"
+RESULTS = ROOT / "bench" / "results"
+MACHINE = "apple-m4"
+
+
+def gbench(name):
+    """Mean aggregates of a Google Benchmark JSON file, by run name."""
+    data = json.loads((RESULTS / f"{MACHINE}-{name}.json").read_text())
+    return {b["run_name"]: b for b in data["benchmarks"]
+            if b.get("aggregate_name") == "mean"}
+
+
+def study(name):
+    """Rows of a study CSV, grouped by (book, confidence, method)."""
+    runs = defaultdict(list)
+    with open(RESULTS / f"{MACHINE}-study-{name}.csv", newline="") as f:
+        for r in csv.DictReader(f):
+            runs[(r["book"], float(r["confidence"]), r["method"])].append(
+                (float(r["var"]), float(r["cvar"]), int(r["components"])))
+    return runs
+
+
+def variance_ratio(runs, book, conf, base, method, k):
+    """Variance across runs of measure k (0 VaR, 1 CVaR), base over method."""
+    return (variance([r[k] for r in runs[(book, conf, base)]])
+            / variance([r[k] for r in runs[(book, conf, method)]]))
 
 # Categorical slots 1-3 (blue, orange, aqua), validated all-pairs for CVD in both
 # modes; light-mode orange and aqua are under 3:1 on white, so every chart that
@@ -71,6 +111,11 @@ def save(fig, name, mode):
     plt.close(fig)
 
 
+def times(v):
+    """A ratio as a label: two significant figures, no exponent (265x, 4.6x)."""
+    return f"{v:.0f}x" if v >= 100 else f"{v:.2g}x"
+
+
 def grouped_bars(ax, t, groups, series, values, log_y=False, fmt="{:.1f}x", base=0.0):
     """values[s][g]; one colour per series in slot order, labels on the bars.
     Bars rise from `base` (1x on a log scale: a bar's length is its gain)."""
@@ -84,7 +129,7 @@ def grouped_bars(ax, t, groups, series, values, log_y=False, fmt="{:.1f}x", base
                       linewidth=1.5)
         for b, v in zip(bars, values[s]):
             y = v
-            ax.annotate(fmt.format(v), (b.get_x() + b.get_width() / 2, y),
+            ax.annotate(fmt(v) if callable(fmt) else fmt.format(v), (b.get_x() + b.get_width() / 2, y),
                         xytext=(0, 2), textcoords="offset points", ha="center",
                         va="bottom", fontsize=7.5, color=t["text"])
     ax.set_xticks(x, groups)
@@ -97,17 +142,24 @@ def grouped_bars(ax, t, groups, series, values, log_y=False, fmt="{:.1f}x", base
 
 
 # ----------------------------------------------------------------- speedups
-# Single thread, paths per second (README "Speed"; apple-m4-same-session-step1 to
-# step3 result files: each step built at its own commit, run back to back).
-STEPS = {
-    "GBM call": (32.4, 30.5, 122.2),
-    "P&L, 1 asset": (29.1, 28.4, 129.9),
-    "P&L, 10 assets": (5.34, 5.32, 20.5),
-    "P&L, 50 assets": (0.966, 0.950, 3.20),
+# Single thread, paths per second; each step built at its own commit and run
+# back to back (same-session-step1 to step3).
+STEP_BENCH = {
+    "GBM call": "BM_GbmCallPaths/1000000",
+    "P&L, 1 asset": "BM_SimulatePnl/1",
+    "P&L, 10 assets": "BM_SimulatePnl/10",
+    "P&L, 50 assets": "BM_SimulatePnl/50",
 }
 
 
+def load_steps():
+    runs = [gbench(f"same-session-step{i}") for i in (1, 2, 3)]
+    return {label: tuple(r[b]["items_per_second"] / 1e6 for r in runs)
+            for label, b in STEP_BENCH.items()}
+
+
 def plot_speedup(mode):
+    STEPS = load_steps()
     t = THEMES[mode]
     fig, (ax,) = figure(t, 7.2, 3.6)
     groups = list(STEPS)
@@ -125,16 +177,23 @@ def plot_speedup(mode):
 
 
 # ----------------------------------------------------------------- threads
-# Wall-clock, M paths per second (README thread table; step2-threads, step3-simd).
+# Wall-clock, M paths per second (step2-threads, step3-simd).
 THREADS = [1, 2, 4, 8, 10]
-THREAD_DATA = {
-    "GBM call, 10M paths": ([28.5, 50.6, 81.7, 134, 126], [123, 241, 443, 640, 699]),
-    "Risk report, 10 assets, 2M paths": ([4.77, 9.86, 18.0, 21.8, 24.2],
-                                         [19.7, 38.9, 70.5, 96.1, 107]),
+THREAD_BENCH = {
+    "GBM call, 10M paths": "BM_GbmCallThreads",
+    "Risk report, 10 assets, 2M paths": "BM_SimulateRiskThreads",
 }
 
 
+def load_threads():
+    runs = [gbench("step2-threads"), gbench("step3-simd")]
+    return {label: tuple([r[f"{b}/{n}/real_time"]["items_per_second"] / 1e6 for n in THREADS]
+                         for r in runs)
+            for label, b in THREAD_BENCH.items()}
+
+
 def plot_threads(mode):
+    THREAD_DATA = load_threads()
     t = THEMES[mode]
     fig, axes = figure(t, 7.2, 3.4, ncols=2)
     for ax, (name, (s2, s3)) in zip(axes, THREAD_DATA.items()):
@@ -159,22 +218,28 @@ def plot_threads(mode):
 
 
 # ----------------------------------------------------------------- pricer
-# Efficiency gain = variance ratio x time ratio (README variance-reduction table,
-# step4-variance-reduction).
-PRICER = {
-    "ATM call": (3.3, 6.6, 45),
-    "OTM call\nK = 130": (1.8, 1.6, 21),
-    "deep OTM call\nK = 160": (1.6, 1.1, 2.6),
-    "ITM put\nK = 120": (22, 6.6, 265),
-}
+# Efficiency gain = (plain se^2 x time) / (method se^2 x time), from
+# BM_PricerMethod/method/case in step4-variance-reduction.
+PRICER_CASES = ["ATM call", "OTM call\nK = 130", "deep OTM call\nK = 160", "ITM put\nK = 120"]
+
+
+def load_pricer():
+    r = gbench("step4-variance-reduction")
+    out = {}
+    for c, label in enumerate(PRICER_CASES):
+        cost = [r[f"BM_PricerMethod/{m}/{c}"]["se"] ** 2 * r[f"BM_PricerMethod/{m}/{c}"]["real_time"]
+                for m in range(4)]
+        out[label] = tuple(cost[0] / cost[m] for m in (1, 2, 3))
+    return out
 
 
 def plot_pricer(mode):
+    PRICER = load_pricer()
     t = THEMES[mode]
     fig, (ax,) = figure(t, 7.2, 3.6)
     vals = list(zip(*PRICER.values()))
     grouped_bars(ax, t, list(PRICER), ["antithetic", "control variate", "both"],
-                 [list(v) for v in vals], log_y=True, fmt="{:g}x", base=1.0)
+                 [list(v) for v in vals], log_y=True, fmt=times, base=1.0)
     ax.set_ylim(1, 1000)
     title(fig, t, "Pricer: variance reduction efficiency",
           "Less compute for the same accuracy, against plain sampling (log scale); S0 = 100, vol 20%, T = 1")
@@ -184,13 +249,19 @@ def plot_pricer(mode):
 
 # ----------------------------------------------------------------- importance sampling
 # Variance ratio, plain over importance sampled, 200 runs of 20k paths each, on
-# the 10-asset long/short book (README importance-sampling table). One long
-# asset gives the same curve to within the runs' ~15% uncertainty.
+# the 10-asset long/short book (study-importance).
 CONF = ["95%", "99%", "99.9%", "99.99%"]
-IS_DATA = {"VaR": (10, 40, 276, 2400), "CVaR": (28, 134, 1143, 7900)}
+CONF_VALUES = [0.95, 0.99, 0.999, 0.9999]
+
+
+def load_importance(book="10 assets"):
+    runs = study("importance")
+    return {m: tuple(variance_ratio(runs, book, c, "plain", "importance", k) for c in CONF_VALUES)
+            for k, m in enumerate(("VaR", "CVaR"))}
 
 
 def plot_importance(mode):
+    IS_DATA = load_importance()
     t = THEMES[mode]
     fig, (ax,) = figure(t, 7.2, 3.6)
     style(ax, t, ylog=True)
@@ -201,7 +272,7 @@ def plot_importance(mode):
         ax.annotate(measure, (x[-1], ys[-1]), xytext=(8, 0), textcoords="offset points",
                     va="center", fontsize=9, color=t["text"])
         for xi, y in zip(x, ys):
-            ax.annotate(f"{y:g}x", (xi, y), xytext=(0, 8 if s else -13),
+            ax.annotate(times(y), (xi, y), xytext=(0, 8 if s else -13),
                         textcoords="offset points", ha="center", fontsize=7.5,
                         color=t["muted"])
     ax.set_xticks(x, CONF)
@@ -217,18 +288,18 @@ def plot_importance(mode):
 
 # ----------------------------------------------------------------- mixture
 # VaR variance ratio against plain at 99.9%, 200 runs of 20k paths, one-year
-# books (README shift-mixture table, step4-risk-shift-mixture).
-MIXTURE = {
-    "short 2": (11, 233),
-    "short 4": (4, 190),
-    "short 10": (1, 140),
-    "short 50": (13, 12),
-    "pair": (5, 203),
-    "long 4": (202, 183),
-}
+# books (study-mixture).
+MIXTURE_BOOKS = ["short 2", "short 4", "short 10", "short 50", "pair", "long 4"]
+
+
+def load_mixture(conf=0.999, k=0):
+    runs = study("mixture")
+    return {b: tuple(variance_ratio(runs, b, conf, "plain", m, k) for m in ("single", "mixture"))
+            for b in MIXTURE_BOOKS}
 
 
 def plot_mixture(mode):
+    MIXTURE = load_mixture()
     t = THEMES[mode]
     fig, (ax,) = figure(t, 7.2, 3.6)
     style(ax, t)
@@ -245,9 +316,9 @@ def plot_mixture(mode):
             ax.plot(v, i, marker="o", markersize=8, color=t["series"][s],
                     markeredgecolor=t["surface"], markeredgewidth=1.5, zorder=2)
         lo, hi = sorted((single, mixed))
-        ax.annotate(f"{lo:g}x", (lo, i), xytext=(-8, 0), textcoords="offset points",
+        ax.annotate(times(lo), (lo, i), xytext=(-8, 0), textcoords="offset points",
                     ha="right", va="center", fontsize=8, color=t["text"])
-        ax.annotate(f"{hi:g}x", (hi, i), xytext=(8, 0), textcoords="offset points",
+        ax.annotate(times(hi), (hi, i), xytext=(8, 0), textcoords="offset points",
                     ha="left", va="center", fontsize=8, color=t["text"])
     ax.set_yticks(range(len(books)), books)
     ax.tick_params(axis="y", length=0)
@@ -270,12 +341,19 @@ def plot_mixture(mode):
 
 # ----------------------------------------------------------------- z-space picture
 # Short one unit each of two uncorrelated assets (S0 100, mu 5%, vol 60%, one
-# year): the loss region {P&L <= -VaR} at 99.9% (VaR 567.4, measured) and where
-# each scheme puts its paths. Simulated here with numpy for the picture only.
-S0, MU, VOL, H, VAR = 100.0, 0.05, 0.6, 1.0, 567.4
+# year): the loss region {P&L <= -VaR} at 99.9% (VaR: the mean of the mixture
+# study's 200 runs) and where each scheme puts its paths. Simulated here with
+# numpy for the picture only.
+S0, MU, VOL, H = 100.0, 0.05, 0.6, 1.0
 D = (MU - 0.5 * VOL * VOL) * H
 S = VOL * sqrt(H)
-THRESH = 2.0 + VAR / S0  # loss beyond VaR  <=>  e^{d+s z1} + e^{d+s z2} >= THRESH
+THRESH = None  # loss beyond VaR  <=>  e^{d+s z1} + e^{d+s z2} >= THRESH; set in main
+
+
+def set_threshold():
+    global THRESH
+    var = mean(r[0] for r in study("mixture")[("short 2", 0.999, "mixture")])
+    THRESH = 2.0 + var / S0
 
 
 def in_loss(z):
@@ -349,7 +427,70 @@ def plot_zspace(mode):
     save(fig, "z-space", mode)
 
 
+def rows(name):
+    with open(RESULTS / f"{MACHINE}-study-{name}.csv", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def summary():
+    """The derived numbers the README quotes, for copying into its tables."""
+    print("Single thread, M paths/s (step 1, 2, 3):")
+    for k, v in load_steps().items():
+        print(f"  {k}: " + ", ".join(f"{x:.3g}" for x in v) + f"  (step 3 {v[2] / v[0]:.2g}x)")
+    print("Threads, M paths/s (step 2 / step 3):", THREADS)
+    for k, (a, b) in load_threads().items():
+        print(f"  {k}: " + ", ".join(f"{x:.3g}/{y:.3g}" for x, y in zip(a, b)))
+    print("Pricer efficiency (antithetic, control variate, both):")
+    for k, v in load_pricer().items():
+        print(f"  {k.replace(chr(10), ' ')}: " + ", ".join(f"{x:.2g}x" for x in v))
+    print("Importance sampling, variance ratio plain / IS (95, 99, 99.9, 99.99%):")
+    for book in ("1 asset", "10 assets"):
+        for m, v in load_importance(book).items():
+            print(f"  {book} {m}: " + ", ".join(f"{x:.3g}x" for x in v))
+    t_is = gbench("step4-risk-importance")
+    for book, n in (("1 asset", 1), ("10 assets", 10)):
+        tr = (t_is[f"BM_RiskImportance/0/{n}"]["real_time"]
+              / t_is[f"BM_RiskImportance/1/{n}"]["real_time"])
+        print(f"  {book} efficiency (x time ratio {tr:.2f}): " + "; ".join(
+            f"{c:.2%} VaR {v * tr:.3g}x CVaR {cv * tr:.3g}x" for c, v, cv in
+            zip(CONF_VALUES, load_importance(book)["VaR"], load_importance(book)["CVaR"])))
+    print("Antithetic, spread (sd) plain / antithetic over 400 runs: mean, VaR 99%, CVaR 99%")
+    anti = defaultdict(list)
+    for r in rows("antithetic"):
+        anti[(r["book"], r["method"])].append([float(r[k]) for k in ("mean", "var", "cvar")])
+    for b in sorted({k[0] for k in anti}):
+        p, a = anti[(b, "plain")], anti[(b, "antithetic")]
+        print(f"  {b}: " + ", ".join(
+            f"{sqrt(variance([x[i] for x in p]) / variance([x[i] for x in a])):.3g}x"
+            for i in range(3)))
+    print("Shift mixture, variance ratio against plain, single / mixture:")
+    runs = study("mixture")
+    for b in MIXTURE_BOOKS:
+        comps = runs[(b, 0.999, "mixture")][0][2]
+        cells = [f"{load_mixture(c, k)[b][0]:.3g}x / {load_mixture(c, k)[b][1]:.3g}x"
+                 for c, k in ((0.99, 0), (0.999, 0), (0.999, 1))]
+        print(f"  {b} ({comps} components): 99% VaR {cells[0]}; 99.9% VaR {cells[1]}; "
+              f"99.9% CVaR {cells[2]}")
+    t_mix = gbench("step4-risk-shift-mixture")
+    for n in (4, 10, 50):
+        b = f"short {n}"
+        tr = (t_mix[f"BM_RiskShiftMixture/0/{n}"]["real_time"]
+              / t_mix[f"BM_RiskShiftMixture/1/{n}"]["real_time"])
+        v = load_mixture(0.999, 0)[b]
+        cv = load_mixture(0.999, 1)[b]
+        print(f"  {b} mixture efficiency over single at 99.9% (time ratio {tr:.2f}): "
+              f"VaR {v[1] / v[0] * tr:.3g}x, CVaR {cv[1] / cv[0] * tr:.3g}x")
+
+
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--machine", default=MACHINE, help="prefix of the result files")
+    ap.add_argument("--summary", action="store_true", help="print the derived numbers")
+    args = ap.parse_args()
+    MACHINE = args.machine
+    set_threshold()
+    if args.summary:
+        summary()
     for m in THEMES:
         plot_speedup(m)
         plot_threads(m)

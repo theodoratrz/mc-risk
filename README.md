@@ -21,10 +21,10 @@ whether to use FMA.
   3.3x to 4.5x the single-thread speed of the first version; about 700M
   option paths/s and 100M ten-asset risk paths/s on 10 cores.
 - **Samples the tail where it matters**: importance sampling makes VaR at 99.9%
-  about 230x cheaper on a 10-asset book (CVaR 950x), and a fitted mixture of
+  about 200x cheaper on a 10-asset book (CVaR 770x), and a fitted mixture of
   shifts handles books whose losses come from several directions (short
-  baskets, pair trades, short straddles), where one shift gets 1x to 11x and
-  the mixture 140x to 280x. On a short straddle one shift is 12% off; the
+  baskets, pair trades, short straddles), where one shift cuts the 99.9% VaR
+  variance 4x to 11x and the mixture 150x to 300x. On a short straddle one shift is 12% off; the
   mixture places a shift on each side.
 - **Reproduces bit for bit**: every result is the same for any thread count,
   and golden tests pin the bits across CPUs and compilers.
@@ -279,7 +279,12 @@ All four print the same report, numbers in hex as well as decimal.
 Release `-O3`, no `-march=native`, mean of 5 repetitions, on an Apple M4
 (4 performance + 6 efficiency cores) with Apple Clang 21, except where a table
 says otherwise.
-The figures are drawn from these tables by `docs/plots/make_plots.py`.
+Every figure is drawn by `docs/plots/make_plots.py` from the raw output in
+`bench/results/` and nothing else: Google Benchmark JSON for times, and one CSV
+row per independent run for the replication studies (`bench/studies.cpp`). The
+tables quote what `make_plots.py --summary` derives from the same files.
+`bench/run_studies.sh` reruns every study (fixed seeds, about 20 s here) and
+redraws the figures.
 
 ### Speed
 
@@ -384,11 +389,11 @@ the tool.
 | 10 | 50.4 ms | 34.9 ms | 1.44x |
 | 50 | 317 ms | 202 ms | 1.57x |
 
-Over 400 runs of 20k values, the spread of the P&L mean shrinks 15.6x (one
-asset, 10 days) and 21x (10 assets, 10 days): over a short horizon the P&L is
-nearly linear in `z`, and the pair cancels the linear part. Over one year at
-60% vol it shrinks only 1.6x. The spread of VaR and CVaR changes by -10% to +5%,
-within noise: the tail is one-sided, and the partner of a tail loss is almost
+Over 400 runs of 20k values (`study-antithetic`), the standard deviation of
+the P&L mean shrinks 23x (one asset, 10 days) and 28x (10 assets, 10 days):
+over a short horizon the P&L is nearly linear in `z`, and the pair cancels the
+linear part. Over one year at 60% vol it shrinks only 1.6x. The spread of VaR
+and CVaR at 99% changes by -2% to +4%, within noise: the tail is one-sided, and the partner of a tail loss is almost
 never in the tail, so the pairing tells the quantile little. For VaR the gain is
 the speed alone; importance sampling is the tool there. The plain risk path is
 unchanged in speed (within 1%).
@@ -397,7 +402,7 @@ unchanged in speed (within 1%).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/importance-sampling-dark.svg">
-  <img alt="Variance reduction from importance sampling on a 10-asset book: VaR 10x at 95% to 2400x at 99.99%, CVaR 28x to 7900x" src="docs/img/importance-sampling-light.svg">
+  <img alt="Variance reduction from importance sampling on a 10-asset book: VaR 10x at 95% to 1810x at 99.99%, CVaR 31x to 6080x" src="docs/img/importance-sampling-light.svg">
 </picture>
 
 Time, one thread, 1M paths, 99%:
@@ -411,24 +416,27 @@ Time, one thread, 1M paths, 99%:
 The extra time is the weighted tail (about 8 ms per 1M paths: sorting the
 65k-value sample that brackets VaR, the split pass and the bracket's sort), a
 fixed cost that matters only when paths are cheap. Spread of 200 runs of 20k
-paths each, plain over importance sampled, as a variance ratio, and the
+paths each (`study-importance`), plain over importance sampled, as a variance ratio, and the
 efficiency gain (variance ratio x time ratio) in brackets. Long 100 units of one
 asset (vol 30%), and a 10-asset book long 7 and short 3 (vols 15% to 42%,
 correlation 0.3), both over 10 days:
 
 | Confidence | 1 asset, VaR | 1 asset, CVaR | 10 assets, VaR | 10 assets, CVaR |
 |---|---|---|---|---|
-| 95% | 9x (4.6x) | 26x (13x) | 10x (8.3x) | 28x (23x) |
-| 99% | 36x (19x) | 127x (65x) | 40x (33x) | 134x (112x) |
-| 99.9% | 271x (140x) | 998x (510x) | 276x (230x) | 1143x (950x) |
-| 99.99% | 2800x (1400x) | 8100x (4100x) | 2400x (2000x) | 7900x (6600x) |
+| 95% | 8.1x (4.1x) | 30x (16x) | 10x (8.4x) | 31x (26x) |
+| 99% | 34x (18x) | 136x (70x) | 43x (36x) | 150x (125x) |
+| 99.9% | 262x (134x) | 1160x (593x) | 236x (196x) | 928x (773x) |
+| 99.99% | 3260x (1670x) | 11300x (5800x) | 1810x (1510x) | 6080x (5060x) |
 
-Each ratio is uncertain by about 15% (200 runs). The gain grows with the
+Each ratio is uncertain by about 15% at 95% to 99.9% (200 runs); at 99.99% the
+plain runs see 2 tail paths each, so their spread is itself noisy, and an
+earlier set of runs gave ratios 25% different. The gain grows with the
 confidence because plain sampling sees only `n (1 - alpha)` tail paths, 2 of
 20k at 99.99%, while the shifted run puts about half its paths there. CVaR
 gains more than VaR: it averages over all of them. The importance-sampled
 means agree with the exact values to within their error at every level; plain
-sampling at 99.99% is biased (2013 against an exact 1982) as well as noisy.
+sampling at 99.99% is biased (2018 +- 8 against an exact 1981.7) as well as
+noisy.
 Each run here uses the shift for its own confidence; one report at several
 confidences uses the deepest one's, which costs the shallower ones some of
 their gain.
@@ -437,35 +445,36 @@ their gain.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/z-space-dark.svg">
-  <img alt="Paths of three schemes on a two-asset short basket: plain sampling puts none in the loss region, the single shift 598 worth 65 evenly weighted paths, the mixture 729 worth 280" src="docs/img/z-space-light.svg">
+  <img alt="Paths of three schemes on a two-asset short basket: plain sampling puts none in the loss region, the single shift 597 worth 65 evenly weighted paths, the mixture 729 worth 279" src="docs/img/z-space-light.svg">
 </picture>
 
 Each panel draws 1,500 paths for a book short two uncorrelated assets over a
-year, with the loss region beyond the 99.9% VaR shaded. Plain sampling puts no
+year, with the loss region beyond the 99.9% VaR (567.5, the mixture study's
+mean) shaded. Plain sampling puts no
 paths there. The single shift aims between the two ways this book loses (either
 asset jumping), so its paths in the region carry very uneven weights and are
 worth only 65 evenly weighted ones. The mixture centres a component on each
-(and one where both move), and its tail paths are worth 280.
+(and one where both move), and its tail paths are worth 279.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/shift-mixture-dark.svg">
-  <img alt="Single shift against mixture of shifts at 99.9%: short baskets of 2, 4 and 10 go from 1x-11x to 140x-233x, the pair trade from 5x to 203x; short 50 and long 4 are unchanged" src="docs/img/shift-mixture-light.svg">
+  <img alt="Single shift against mixture of shifts at 99.9%: short baskets of 2, 4 and 10 go from 4x-11x to 153x-262x, the pair trade from 7x to 304x; short 50 and long 4 change little" src="docs/img/shift-mixture-light.svg">
 </picture>
 
 Shift mixture against the single shift, over one year: short baskets of
 uncorrelated assets (vol 60%, one unit short each), a pair trade (long one,
 short another, correlation 0.9, vol 40%) and a long basket for contrast.
-Variance ratio against plain sampling over 200 runs of 20k paths, and the
-mixture's components (including the defensive one):
+Variance ratio against plain sampling over 200 runs of 20k paths
+(`study-mixture`), and the mixture's components (including the defensive one):
 
 | Book | Components | 99% VaR, single / mixture | 99.9% VaR, single / mixture | 99.9% CVaR, single / mixture |
 |---|---|---|---|---|
-| Short 2 | 4 | 7x / 33x | 11x / 233x | 21x / 944x |
-| Short 4 | 6 | 4x / 23x | 4x / 190x | 7x / 871x |
-| Short 10 | 12 | 2x / 3x | 1x / 140x | 2x / 530x |
-| Short 50 | 18 | 11x / 9x | 13x / 12x | 12x / 27x |
-| Pair | 2 | 5x / 24x | 5x / 203x | 12x / 1128x |
-| Long 4 | 2 | 23x / 17x | 202x / 183x | 675x / 720x |
+| Short 2 | 4 | 6x / 37x | 11x / 262x | 25x / 1340x |
+| Short 4 | 6 | 3x / 18x | 5x / 217x | 6x / 839x |
+| Short 10 | 12 | 4x / 5x | 4x / 153x | 6x / 516x |
+| Short 50 | 18 | 8x / 7x | 8x / 12x | 9x / 18x |
+| Pair | 2 | 5x / 34x | 7x / 304x | 14x / 1470x |
+| Long 4 | 2 | 28x / 22x | 177x / 147x | 662x / 524x |
 
 Time for 1M paths at 99.9%, one thread, including the pilot (about 4 to 7 ms)
 and the mixture weights (each component's density at every path, so the cost
@@ -473,15 +482,14 @@ grows with components x assets):
 
 | Short basket | Single shift | Mixture | Mixture efficiency over single at 99.9%, VaR / CVaR |
 |---|---|---|---|
-| 4 assets | 28.9 ms | 54.3 ms | 25x / 71x |
-| 10 assets | 59.5 ms | 111 ms | 75x / 177x |
-| 50 assets | 332 ms | 523 ms | 0.6x / 1.5x |
+| 4 assets | 28.9 ms | 54.3 ms | 25x / 72x |
+| 10 assets | 59.5 ms | 111 ms | 20x / 43x |
+| 50 assets | 332 ms | 523 ms | 1.0x / 1.2x |
 
 The mixture is for books with a few loss directions. At 99% on the 10-asset
 basket the tail is one broad region rather than separate ones, and no Gaussian
 shift fits it well. With 50 symmetric directions the 16-component cap covers
-a third of them (a cap of 64 measured 49x at 99.9%, at about three times the
-cost per path). On long books one shift already fits, and the mixture only
+a third of them. On long books one shift already fits, and the mixture only
 adds its cost. So it is an option, not the default.
 
 ### Tail memory
@@ -592,7 +600,9 @@ TSan, plus GCC with `-march=native` for the FMA path on x86
 (`.github/workflows/ci.yml`).
 
 Regenerating the figures needs matplotlib (`python3 -m pip install matplotlib
-numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`.
+numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`,
+which reads only `bench/results/`. To rerun the studies as well:
+`bench/run_studies.sh build`.
 
 ## What the tests check
 
