@@ -208,6 +208,13 @@ All four print the same report, numbers in hex as well as decimal.
   them; it matches the closed form for a book without options to 1e-14), and the
   inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
   the importance-sampling shift is platform-independent).
+- **Gaussian (delta-normal) VaR and CVaR** (`gaussian_tail_risk`,
+  `delta_normal_tail_risk` in `mcr/risk_analytic.hpp`): `VaR = s z - m` and
+  `CVaR = s phi(z) / (1 - alpha) - m` for a normal P&L, and the
+  variance-covariance VaR of a linear book (`m = sum w_k mu_k h`,
+  `s^2 = w^T Sigma w h`). It is exact for a P&L linear in normal returns; for
+  the engine's lognormal prices it is the short-horizon limit, and the engine
+  is tested to converge to it.
 
 ### Variance reduction
 
@@ -716,6 +723,13 @@ which reads only `bench/results/`. To rerun the studies as well:
   checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
   p = 1e-300 to 1 - 1e-10
+- Delta-normal: `gaussian_tail_risk` matches the standard normal's quantiles
+  and tail means to 1e-13, shifts with the mean and scales with the sd; the
+  one-asset and two-asset cases equal the hand formulas; books with options
+  are refused. The engine's VaR on a 10-asset long/short book (4M paths)
+  converges to it as the horizon shrinks: the gap falls more than 2.5x for
+  each tenfold cut in `h` (3.9% at 10 days, 1.2% at 1 day, 0.2% at 0.1 day)
+  and is within 0.5% at 0.01 day
 
 ## Known limitations
 

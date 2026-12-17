@@ -111,6 +111,38 @@ struct TailRiskExact {
   return v * horizon;
 }
 
+// VaR and CVaR of a normally distributed P&L with the given mean and standard
+// deviation, as positive losses: with z = Phi^{-1}(alpha),
+//   VaR  = sd z - mean
+//   CVaR = sd phi(z) / (1 - alpha) - mean.
+[[nodiscard]] inline TailRiskExact gaussian_tail_risk(double mean, double sd, double confidence) {
+  if (!(confidence > 0.0 && confidence < 1.0))
+    throw std::invalid_argument("gaussian_tail_risk: confidence must be in (0, 1)");
+  if (!(sd >= 0.0) || !std::isfinite(sd) || !std::isfinite(mean))
+    throw std::invalid_argument("gaussian_tail_risk: sd must be finite and non-negative");
+  const double z = norm_inv(confidence);
+  return {sd * z - mean, sd * norm_pdf(z) / (1.0 - confidence) - mean};
+}
+
+// Delta-normal (variance-covariance) VaR and CVaR of a linear book: the P&L
+// approximated as normal with mean sum_k w_k mu_k h and variance
+// delta_normal_variance, w_k = q_k S_k. Exact for a P&L that is linear in
+// normal returns; for the engine's lognormal prices it is the h -> 0 limit,
+// off by a relative O(sigma sqrt(h)). Books with options are refused: their
+// P&L is not linear in the returns.
+[[nodiscard]] inline TailRiskExact delta_normal_tail_risk(const std::vector<Asset>& assets,
+                                                          const Matrix& correlation,
+                                                          const Portfolio& pf, double horizon,
+                                                          double confidence) {
+  if (!pf.options.empty())
+    throw std::invalid_argument("delta_normal_tail_risk: the book must have no options");
+  const double var = delta_normal_variance(assets, correlation, pf, horizon);
+  double mean = 0.0;
+  for (std::size_t k = 0; k < assets.size(); ++k)
+    mean += pf.quantity[k] * assets[k].spot * assets[k].drift * horizon;
+  return gaussian_tail_risk(mean, std::sqrt(var), confidence);
+}
+
 // ---------------------------------------------------------------- options
 
 // Black-Scholes value of one option at price s with tau years left, from
