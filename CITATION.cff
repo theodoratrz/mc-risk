@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "mc-risk: bit-reproducible Monte Carlo VaR and CVaR in C++20"
+abstract: >-
+  A header-only C++20 Monte Carlo engine for option pricing and portfolio
+  risk (VaR and CVaR) under correlated geometric Brownian motion. Every result
+  is a pure function of the seed and the path index, so runs give the same
+  bits for any thread count, either parallel backend (std::thread or OpenMP)
+  and any split across processes. Includes importance sampling for deep
+  tails, validation against closed forms, calibration to price histories and
+  Python bindings.
+authors:
+  - given-names: Theodora
+    family-names: Troizi
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/theodoratrz/mc-risk"
+keywords:
+  - Monte Carlo
+  - value at risk
+  - expected shortfall
+  - reproducibility
+  - C++20
+  - OpenMP

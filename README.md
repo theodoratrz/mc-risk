@@ -1,12 +1,66 @@
 # mc-risk
 
-A C++20 Monte Carlo engine for pricing and portfolio risk, built around one
-design rule: **every result is a pure function of `(seed, path index)`**, so it is
-bit-reproducible regardless of thread count or scheduling, and (with no libm in
-the simulation) across CPUs, operating systems and compilers that agree on
-whether to use FMA.
+A C++20 Monte Carlo engine for Value at Risk and Expected Shortfall (CVaR) of
+portfolios of correlated assets, and for option prices, built so that **every
+result is a pure function of the inputs and the seed**: the same bits for any
+number of threads, either parallel backend (std::thread or OpenMP), any split
+across processes, and (since the simulation calls no libm) any CPU, OS and
+compiler that agree on FMA. It is header-only, tested against closed forms,
+calibrates to price histories, and has a small Python module.
 
-## What it does
+All numbers in this README come from runs on one Apple M4 (4 performance + 6
+efficiency cores, macOS 26, Apple Clang 21) unless a line says otherwise,
+and every figure and table is generated from the raw output in `bench/results/`.
+
+## Quick start
+
+```sh
+cmake -S . -B build && cmake --build build -j   # needs CMake 3.20+ and a C++20 compiler
+ctest --test-dir build                          # 197 tests
+./build/mcr_risk single examples/fx-book.job    # 10-day VaR/CVaR of an FX book, 10M paths
+
+pip install . && python -m unittest discover -s python/tests   # Python module mcrisk
+docker build -t mc-risk . && docker run --rm mc-risk           # builds and tests in Ubuntu
+```
+
+Optional: `-DMCR_OPENMP=ON` for the OpenMP backend (on macOS, `brew install
+libomp` first). Details in [Build and test](#build-and-test); the C++, command
+line and Python interfaces in [Usage](#usage).
+
+## Validation
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/convergence-dark.svg">
+  <img alt="Relative RMS error against paths on log axes, for the ATM call against Black-Scholes and for one asset's 99% VaR and CVaR against the exact lognormal values; every line falls as 1/sqrt(N), and variance reduction shifts it down" src="docs/img/convergence-light.svg">
+</picture>
+
+| Check | Against | Result |
+|---|---|---|
+| Option price, VaR and CVaR, 1K to 4M paths, 100 runs each | Black-Scholes; exact lognormal VaR and CVaR | error falls as `N^-0.49` to `N^-0.51` (theory `N^-0.5`); no bias beyond 1.6 standard errors at 4M |
+| 10-asset VaR, horizons 0.01 to 30 days | delta-normal closed form (its short-horizon limit) | gap shrinks as `sqrt(h)`: 6.3% at 30 days, 0.2% at 0.1 day, noise below |
+| Covariance estimator, 100 to 1M rows | known covariance (synthetic data) | RMS error within 8% of Gaussian theory at every length |
+| 1 to 10 threads, both backends, 1 to 40 shards | the serial run | identical bits (tests for 1-8 threads; scaling and shard runs for the rest) |
+| FX job on Linux, GCC 13 (Docker) and from Python | the macOS / Apple Clang run | identical report, every hex digit |
+| Real data: 7 currencies, 5 years of Fed H.10 rates | historical simulation | one-day 99% VaR 73,892 (GBM) against 79,849 (historical); returns fat-tailed, normality rejected |
+
+Details in [Validation against closed forms](#validation-against-closed-forms),
+[Covariance recovery](#covariance-recovery) and [Real data: an FX
+book](#real-data-an-fx-book).
+
+## Scaling
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/scaling-dark.svg">
+  <img alt="Strong scaling on an Apple M4, std::thread pool and OpenMP on top of each other: speedup 3.5-3.7x on the 4 performance cores (87-91% efficiency), 5.0-5.3x on all 10 cores (49-53%)" src="docs/img/scaling-light.svg">
+</picture>
+
+Strong scaling of a 10M-path option price and a 2M-path 10-asset risk report:
+87-91% parallel efficiency on the 4 performance cores, 5.0-5.3x on all 10
+(the other 6 are efficiency cores). The std::thread pool and OpenMP are within
+2% of each other and give the same bits. A Slurm script for the same
+benchmark is included, untested on a cluster. Details in [Scaling](#scaling-stdthread-pool-and-openmp).
+
+## Features
 
 - **Prices options** on one GBM asset, checked against Black-Scholes, with
   antithetic sampling and a control variate: together 2.6x to 265x less compute
@@ -21,10 +75,10 @@ whether to use FMA.
   3.3x to 4.5x the single-thread speed of the first version; about 700M
   option paths/s and 100M ten-asset risk paths/s on 10 cores.
 - **Samples the tail where it matters**: importance sampling makes VaR at 99.9%
-  about 230x cheaper on a 10-asset book (CVaR 950x), and a fitted mixture of
+  about 200x cheaper on a 10-asset book (CVaR 770x), and a fitted mixture of
   shifts handles books whose losses come from several directions (short
-  baskets, pair trades, short straddles), where one shift gets 1x to 11x and
-  the mixture 140x to 280x. On a short straddle one shift is 12% off; the
+  baskets, pair trades, short straddles), where one shift cuts the 99.9% VaR
+  variance 4x to 11x and the mixture 150x to 300x. On a short straddle one shift is 12% off; the
   mixture places a shift on each side.
 - **Reproduces bit for bit**: every result is the same for any thread count,
   and golden tests pin the bits across CPUs and compilers.
@@ -89,9 +143,28 @@ is in `include/mcr/risk_io.hpp`; `examples/ten-assets.job` is one, and
 
 All four print the same report, numbers in hex as well as decimal.
 
+**Python.** `pip install .` builds a small module, `mcrisk`, with three
+functions: `calibrate_gbm`, `simulate_risk` and `delta_normal_tail_risk`
+(arrays in, dicts of arrays out; see `python/README.md`).
+[`notebooks/fx_var.ipynb`](notebooks/fx_var.ipynb) uses them on the FX data
+below and reproduces the C++ run of `examples/fx-book.job` bit for bit.
+
+```python
+import mcrisk
+r = mcrisk.simulate_risk(spots=[100.0, 80.0], drifts=[0.07, 0.04], vols=[0.25, 0.35],
+                         correlation=[[1, 0.6], [0.6, 1]], horizon=10 / 252,
+                         positions=[100.0, -50.0], paths=2_000_000, seed=42,
+                         confidences=[0.99, 0.999])
+r["var"], r["cvar"]
+```
+
 ## Design
 
 ### Reproducibility
+
+Figures (`docs/img/`) and raw results (`bench/results/`) are generated, not
+edited by hand: `bench/run_studies.sh build` reruns the studies and
+`python3 docs/plots/make_plots.py` redraws every figure from `bench/results/`.
 
 - **Counter-based RNG** (`mcr/philox.hpp`): Philox4x32-10, implemented from the
   Random123 paper and checked against its reference vectors with `static_assert`.
@@ -139,10 +212,9 @@ All four print the same report, numbers in hex as well as decimal.
   reference, bit for bit (tested).
 - **Own vectorisable math** (`mcr/fastmath.hpp`): branch-free `log`, `exp` and
   `sincos(2 pi u)` using fdlibm's polynomials, with no calls or tables, so loops
-  that use them vectorise. libm calls were about two thirds of the batched
-  kernel's time. `sincos_2pi` reduces exactly (on `u`, before multiplying by
+  that use them vectorise. `sincos_2pi` reduces exactly (on `u`, before multiplying by
   2 pi), so it is right at multiples of pi where `sin(2 * pi * u)` is not. All
-  three are within 1 ulp of libm on the tested ranges. `norm_cdf`, for
+  three are within 1 ulp of libm on the tested ranges (the tests print the worst case). `norm_cdf`, for
   revaluing options, is `Phi(-|x|) = e^(-x^2/2) erfcx(|x|/sqrt 2) / 2`: a
   degree-22 Chebyshev series for `erfcx` on a mapped variable (coefficients
   fitted in high precision), and `e^(-x^2/2)` split in two exps so the square
@@ -156,7 +228,13 @@ All four print the same report, numbers in hex as well as decimal.
 - **Thread pool** (`mcr/thread_pool.hpp`): fixed size, one blocking
   `parallel_for`; the caller works too, tasks are handed out from an atomic
   counter, the first task exception is rethrown on the caller, and a nested call
-  runs inline instead of deadlocking.
+  runs inline instead of deadlocking. `ThreadPool(n, ThreadPool::Backend::openmp)`
+  (built with `MCR_OPENMP`) keeps the same rules on an OpenMP parallel region:
+  `num_threads(n)` per region rather than the global setting, so pools of
+  different sizes do not interfere; no OpenMP reductions, since every chunk
+  still writes its own slot and the slots merge in chunk order; exceptions
+  caught inside the region and the first rethrown after it. Results are the
+  same bits on both backends (tested).
 - **Concept-constrained payoffs** (`mcr::Payoff`) with no virtual calls in the loop.
 
 ### Models and risk measures
@@ -208,6 +286,22 @@ All four print the same report, numbers in hex as well as decimal.
   them; it matches the closed form for a book without options to 1e-14), and the
   inverse normal CDF (Wichura AS241, in `mcr/normal.hpp`, with `math::log` so
   the importance-sampling shift is platform-independent).
+- **Gaussian (delta-normal) VaR and CVaR** (`gaussian_tail_risk`,
+  `delta_normal_tail_risk` in `mcr/risk_analytic.hpp`): `VaR = s z - m` and
+  `CVaR = s phi(z) / (1 - alpha) - m` for a normal P&L, and the
+  variance-covariance VaR of a linear book (`m = sum w_k mu_k h`,
+  `s^2 = w^T Sigma w h`). It is exact for a P&L linear in normal returns; for
+  the engine's lognormal prices it is the short-horizon limit, and the engine
+  is tested to converge to it.
+- **Return series** (`mcr/returns.hpp`): `synthetic_returns` draws rows from
+  `N(mu, Sigma)` (row `t` is `mu + L z_t` with `z_t` from Philox stream `t`), so
+  tests and studies have data with a known answer and need nothing
+  downloaded. `CovarianceAccumulator` is the multivariate Welford update with a
+  parallel merge, accumulating the upper triangle so the covariance is exactly
+  symmetric; `estimate_covariance` runs it over the fixed chunks, so both are
+  bit-identical for any thread count. `calibrate_gbm` turns a price history
+  into the engine's inputs: per-asset vol and drift from log returns, the
+  correlation matrix, and the last price as spot.
 
 ### Variance reduction
 
@@ -279,7 +373,47 @@ All four print the same report, numbers in hex as well as decimal.
 Release `-O3`, no `-march=native`, mean of 5 repetitions, on an Apple M4
 (4 performance + 6 efficiency cores) with Apple Clang 21, except where a table
 says otherwise.
-The figures are drawn from these tables by `docs/plots/make_plots.py`.
+Every figure is drawn by `docs/plots/make_plots.py` from the raw output in
+`bench/results/` and nothing else: Google Benchmark JSON for times, and one CSV
+row per independent run for the replication studies (`bench/studies.cpp`). The
+tables quote what `make_plots.py --summary` derives from the same files.
+`bench/run_studies.sh` reruns every study (fixed seeds, about 20 s here) and
+redraws the figures.
+
+### Validation against closed forms
+
+The figure is under [Validation](#validation) at the top. 100 independent
+runs at each path count from 1,024 to 4M (`study-convergence`),
+error relative to the exact value. Every estimator converges at the Monte Carlo
+rate: fitted slopes of log error on log paths are -0.49 to -0.51 (theory
+-0.5), and at 4M paths the mean error of every estimator is within 1.6
+standard errors of zero, so none shows a bias at this resolution.
+
+| Estimate | Exact value | Relative RMS error at 4M paths | Slope |
+|---|---|---|---|
+| ATM call, plain | Black-Scholes | 6.7e-4 | -0.494 |
+| ATM call, antithetic + control variate | Black-Scholes | 1.2e-4 | -0.492 |
+| VaR 99%, plain | lognormal closed form | 7.2e-4 | -0.513 |
+| CVaR 99%, plain | lognormal closed form | 7.6e-4 | -0.507 |
+| VaR 99%, importance sampled | lognormal closed form | 1.2e-4 | -0.509 |
+| CVaR 99%, importance sampled | lognormal closed form | 7.2e-5 | -0.495 |
+
+The call is S0 = K = 100, r = 5%, vol 20%, T = 1; the risk book is long 100
+units of one asset (vol 30%, drift 8%) over 10 days.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/delta-normal-dark.svg">
+  <img alt="Gap between the engine's VaR and the delta-normal closed form against horizon on log axes: it falls like sqrt(h) from 6-9% at 30 days to 0.2-0.3% at 0.1 day, then sits at Monte Carlo noise" src="docs/img/delta-normal-light.svg">
+</picture>
+
+For a multi-asset book there is no closed form for the lognormal engine, but
+there is one for its short-horizon limit: the delta-normal VaR
+(`study-delta-normal`, 10-asset long/short book, 4M paths per horizon). The
+engine's 99% VaR is 6.3% below it at 30 days, 1.2% at 1 day and 0.2% at 0.1
+day, the `O(sigma sqrt(h))` gap the lognormal's skew predicts, and within
+0.11% (Monte Carlo noise) at 0.01 and 0.03 day. Gaussian data has an exact
+answer too: on synthetic Gaussian returns the empirical VaR and CVaR match
+`gaussian_tail_risk` within 4 standard errors (tested, see below).
 
 ### Speed
 
@@ -302,29 +436,19 @@ Step 2 added the thread pool and left the single-thread kernels alone, so it
 runs at step 1's speed (the GBM call about 6% slower). The `tail_risks` row is
 from the step 3 run (`step3-simd`), against that run's full selection.
 
-Step 1 was first measured on an Apple A18 Pro (2 performance + 4 efficiency
-cores) with Apple Clang 17: 7.0 ns, 14.9 ns, 27.6M, 18.0M, 4.09M and 0.74M paths/s, and
-73 ms. A 2-vCPU cloud VM with GCC 13 ran the first three rows of step 1 at
-~13 ns, ~31 ns and ~13.6M paths/s.
-
-How step 3 got there, single-asset pricer, measured at each stage while it was
-built (an earlier session, so its starting point is a little below the table
-above):
-
-| Change | GBM call, 1 thread | Why |
-|---|---|---|
-| step 2 | 27.9M paths/s | one path at a time: a ~140-cycle dependency chain per path |
-| batches of 16, stage by stage | 46.5M | independent paths overlap; 8-lane Welford removes the divide chain |
-| own `log`/`exp`/`sincos` | 87.7M | libm was ~65% of the time and blocked vectorisation |
-| SoA Philox, batches of 64 | 133M | Philox was 58% after that; it needs ~64 streams to hide its 10-round chain (16 is slower than scalar) |
-| explicit `muladd`, contraction off | 121-133M | correctness fix (see Design); the run-to-run spread covers the difference |
-
-Tried and dropped, with numbers: vector-extension Philox (1.56x on Philox alone at
-16 lanes, worse at 32 from register spills, and less portable than the SoA
-form); register-blocked `L z` (the best variant made that loop a third faster,
-about 7% of a 50-asset path; the 4x8 variant spilled registers and was slower);
-an arena allocator (`malloc` does not show in the threaded risk report's
-profile and `memset`/`memmove` are under 0.2% of samples: nothing to win).
+Step 3 came from four changes to the single-asset pricer, in this order:
+batches of paths processed stage by stage, so independent paths overlap
+instead of waiting on one path's dependency chain; the 8-lane Welford, which
+removes the serial divide chain; the library's own `log`, `exp` and `sincos`,
+since libm calls blocked vectorisation; and Philox in structure-of-arrays form
+over batches of 64, enough streams to hide its 10-round chain. The explicit
+`muladd` with contraction off then fixed rounding differences between the
+batched and one-path kernels (see Design). The intermediate measurements were
+not kept, so only the end points are quoted here. Also tried and dropped:
+vector-extension Philox (less portable than the SoA form, and slower at 32
+lanes from register spills), register-blocked `L z` (too small a part of a
+path to matter), and an arena allocator (allocation did not show in the
+profile).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/threads-dark.svg">
@@ -347,6 +471,37 @@ Scaling flattens past four threads because the remaining cores are efficiency
 cores. In step 2 the risk report's serial part (zero-filling the 16 MB P&L
 buffer and a full `nth_element`) held it to 5.2x; step 3 leaves the buffer
 uninitialised for the workers to fill and filters the tail in parallel.
+
+### Scaling: std::thread pool and OpenMP
+
+The figure is under [Scaling](#scaling) at the top. Strong scaling, fixed
+work: the GBM call over 10M paths and the 10-asset risk
+report over 2M paths, 1 to 10 threads, median of 10 runs each, speedup over
+the serial path with no pool (`bench/run_scaling.sh`, raw times in
+`bench/results/apple-m4-scaling.csv`). Apple M4 (4 performance + 6 efficiency
+cores), macOS 26.5, Apple Clang 21 with Homebrew libomp, at commit 2f1f7c1;
+the machine was not idle (1-minute load 3.3 from other applications before
+the run).
+
+| Threads | GBM call, pool | GBM call, OpenMP | Risk report, pool | Risk report, OpenMP |
+|---|---|---|---|---|
+| 1 | 0.98x (98%) | 0.99x (99%) | 1.00x (100%) | 1.00x (100%) |
+| 2 | 1.92x (96%) | 1.92x (96%) | 1.93x (96%) | 1.93x (97%) |
+| 4 | 3.65x (91%) | 3.65x (91%) | 3.48x (87%) | 3.48x (87%) |
+| 8 | 4.98x (62%) | 4.96x (62%) | 4.60x (58%) | 4.53x (57%) |
+| 10 | 5.24x (52%) | 5.29x (53%) | 5.03x (50%) | 4.94x (49%) |
+
+Speedup (parallel efficiency = speedup / threads). The two backends are within
+2% of each other at every count: both hand the same fixed chunks to threads
+dynamically, and the work per chunk dominates. Efficiency holds at 87-91% up to
+four threads and falls after, because threads 5 to 10 land on efficiency
+cores, not because the work stops dividing. Every run printed the same result
+bits, whatever the backend or thread count.
+
+**On a cluster.** `bench/slurm/scaling.sbatch` builds with OpenMP, runs the
+tests on the node and then the same benchmark up to `--cpus-per-task` threads
+with `OMP_PROC_BIND=close OMP_PLACES=cores`. It is untested on a cluster:
+there are no cluster results here.
 
 ### Variance reduction in the pricer
 
@@ -384,20 +539,19 @@ the tool.
 | 10 | 50.4 ms | 34.9 ms | 1.44x |
 | 50 | 317 ms | 202 ms | 1.57x |
 
-Over 400 runs of 20k values, the spread of the P&L mean shrinks 15.6x (one
-asset, 10 days) and 21x (10 assets, 10 days): over a short horizon the P&L is
-nearly linear in `z`, and the pair cancels the linear part. Over one year at
-60% vol it shrinks only 1.6x. The spread of VaR and CVaR changes by -10% to +5%,
-within noise: the tail is one-sided, and the partner of a tail loss is almost
+Over 400 runs of 20k values (`study-antithetic`), the standard deviation of
+the P&L mean shrinks 23x (one asset, 10 days) and 28x (10 assets, 10 days):
+over a short horizon the P&L is nearly linear in `z`, and the pair cancels the
+linear part. Over one year at 60% vol it shrinks only 1.6x. The spread of VaR
+and CVaR at 99% changes by -2% to +4%, within noise: the tail is one-sided, and the partner of a tail loss is almost
 never in the tail, so the pairing tells the quantile little. For VaR the gain is
-the speed alone; importance sampling is the tool there. The plain risk path is
-unchanged in speed (within 1%).
+the speed alone; importance sampling is the tool there.
 
 ### Importance sampling for VaR and CVaR
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/importance-sampling-dark.svg">
-  <img alt="Variance reduction from importance sampling on a 10-asset book: VaR 10x at 95% to 2400x at 99.99%, CVaR 28x to 7900x" src="docs/img/importance-sampling-light.svg">
+  <img alt="Variance reduction from importance sampling on a 10-asset book: VaR 10x at 95% to 1810x at 99.99%, CVaR 31x to 6080x" src="docs/img/importance-sampling-light.svg">
 </picture>
 
 Time, one thread, 1M paths, 99%:
@@ -411,24 +565,26 @@ Time, one thread, 1M paths, 99%:
 The extra time is the weighted tail (about 8 ms per 1M paths: sorting the
 65k-value sample that brackets VaR, the split pass and the bracket's sort), a
 fixed cost that matters only when paths are cheap. Spread of 200 runs of 20k
-paths each, plain over importance sampled, as a variance ratio, and the
+paths each (`study-importance`), plain over importance sampled, as a variance ratio, and the
 efficiency gain (variance ratio x time ratio) in brackets. Long 100 units of one
 asset (vol 30%), and a 10-asset book long 7 and short 3 (vols 15% to 42%,
 correlation 0.3), both over 10 days:
 
 | Confidence | 1 asset, VaR | 1 asset, CVaR | 10 assets, VaR | 10 assets, CVaR |
 |---|---|---|---|---|
-| 95% | 9x (4.6x) | 26x (13x) | 10x (8.3x) | 28x (23x) |
-| 99% | 36x (19x) | 127x (65x) | 40x (33x) | 134x (112x) |
-| 99.9% | 271x (140x) | 998x (510x) | 276x (230x) | 1143x (950x) |
-| 99.99% | 2800x (1400x) | 8100x (4100x) | 2400x (2000x) | 7900x (6600x) |
+| 95% | 8.1x (4.1x) | 30x (16x) | 10x (8.4x) | 31x (26x) |
+| 99% | 34x (18x) | 136x (70x) | 43x (36x) | 150x (125x) |
+| 99.9% | 262x (134x) | 1160x (593x) | 236x (196x) | 928x (773x) |
+| 99.99% | 3260x (1670x) | 11300x (5800x) | 1810x (1510x) | 6080x (5060x) |
 
-Each ratio is uncertain by about 15% (200 runs). The gain grows with the
+Each ratio is uncertain by about 15% at 95% to 99.9% (200 runs); at 99.99% the
+plain runs see 2 tail paths each, so their spread is itself noisy. The gain grows with the
 confidence because plain sampling sees only `n (1 - alpha)` tail paths, 2 of
 20k at 99.99%, while the shifted run puts about half its paths there. CVaR
 gains more than VaR: it averages over all of them. The importance-sampled
 means agree with the exact values to within their error at every level; plain
-sampling at 99.99% is biased (2013 against an exact 1982) as well as noisy.
+sampling at 99.99% is biased (2018 +- 8 against an exact 1981.7) as well as
+noisy.
 Each run here uses the shift for its own confidence; one report at several
 confidences uses the deepest one's, which costs the shallower ones some of
 their gain.
@@ -437,52 +593,124 @@ their gain.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/z-space-dark.svg">
-  <img alt="Paths of three schemes on a two-asset short basket: plain sampling puts none in the loss region, the single shift 598 worth 65 evenly weighted paths, the mixture 729 worth 280" src="docs/img/z-space-light.svg">
+  <img alt="Paths of three schemes on a two-asset short basket: plain sampling puts none in the loss region, the single shift 597 worth 65 evenly weighted paths, the mixture 729 worth 279" src="docs/img/z-space-light.svg">
 </picture>
 
-Each panel draws 1,500 paths for a book short two uncorrelated assets over a
-year, with the loss region beyond the 99.9% VaR shaded. Plain sampling puts no
+An illustration, simulated in numpy by `make_plots.py` (seed 7), not by the
+engine: each panel draws 1,500 paths for a book short two uncorrelated assets over a
+year, with the loss region beyond the 99.9% VaR (567.5, the mixture study's
+mean) shaded. Plain sampling puts no
 paths there. The single shift aims between the two ways this book loses (either
 asset jumping), so its paths in the region carry very uneven weights and are
 worth only 65 evenly weighted ones. The mixture centres a component on each
-(and one where both move), and its tail paths are worth 280.
+(and one where both move), and its tail paths are worth 279.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/shift-mixture-dark.svg">
-  <img alt="Single shift against mixture of shifts at 99.9%: short baskets of 2, 4 and 10 go from 1x-11x to 140x-233x, the pair trade from 5x to 203x; short 50 and long 4 are unchanged" src="docs/img/shift-mixture-light.svg">
+  <img alt="Single shift against mixture of shifts at 99.9%: short baskets of 2, 4 and 10 go from 4x-11x to 153x-262x, the pair trade from 7x to 304x; short 50 and long 4 change little" src="docs/img/shift-mixture-light.svg">
 </picture>
 
 Shift mixture against the single shift, over one year: short baskets of
 uncorrelated assets (vol 60%, one unit short each), a pair trade (long one,
 short another, correlation 0.9, vol 40%) and a long basket for contrast.
-Variance ratio against plain sampling over 200 runs of 20k paths, and the
-mixture's components (including the defensive one):
+Variance ratio against plain sampling over 200 runs of 20k paths
+(`study-mixture`), and the mixture's components (including the defensive one):
 
 | Book | Components | 99% VaR, single / mixture | 99.9% VaR, single / mixture | 99.9% CVaR, single / mixture |
 |---|---|---|---|---|
-| Short 2 | 4 | 7x / 33x | 11x / 233x | 21x / 944x |
-| Short 4 | 6 | 4x / 23x | 4x / 190x | 7x / 871x |
-| Short 10 | 12 | 2x / 3x | 1x / 140x | 2x / 530x |
-| Short 50 | 18 | 11x / 9x | 13x / 12x | 12x / 27x |
-| Pair | 2 | 5x / 24x | 5x / 203x | 12x / 1128x |
-| Long 4 | 2 | 23x / 17x | 202x / 183x | 675x / 720x |
+| Short 2 | 4 | 6x / 37x | 11x / 262x | 25x / 1340x |
+| Short 4 | 6 | 3x / 18x | 5x / 217x | 6x / 839x |
+| Short 10 | 12 | 4x / 5x | 4x / 153x | 6x / 516x |
+| Short 50 | 18 | 8x / 7x | 8x / 12x | 9x / 18x |
+| Pair | 2 | 5x / 34x | 7x / 304x | 14x / 1470x |
+| Long 4 | 2 | 28x / 22x | 177x / 147x | 662x / 524x |
 
-Time for 1M paths at 99.9%, one thread, including the pilot (about 4 to 7 ms)
-and the mixture weights (each component's density at every path, so the cost
+Time for 1M paths at 99.9%, one thread, including the pilot fit and the
+mixture weights (each component's density at every path, so the cost
 grows with components x assets):
 
 | Short basket | Single shift | Mixture | Mixture efficiency over single at 99.9%, VaR / CVaR |
 |---|---|---|---|
-| 4 assets | 28.9 ms | 54.3 ms | 25x / 71x |
-| 10 assets | 59.5 ms | 111 ms | 75x / 177x |
-| 50 assets | 332 ms | 523 ms | 0.6x / 1.5x |
+| 4 assets | 28.9 ms | 54.3 ms | 25x / 72x |
+| 10 assets | 59.5 ms | 111 ms | 20x / 43x |
+| 50 assets | 332 ms | 523 ms | 1.0x / 1.2x |
 
 The mixture is for books with a few loss directions. At 99% on the 10-asset
 basket the tail is one broad region rather than separate ones, and no Gaussian
 shift fits it well. With 50 symmetric directions the 16-component cap covers
-a third of them (a cap of 64 measured 49x at 99.9%, at about three times the
-cost per path). On long books one shift already fits, and the mixture only
+a third of them. On long books one shift already fits, and the mixture only
 adds its cost. So it is an option, not the default.
+
+### Real data: an FX book
+
+The engine calibrated to real prices, offline. `data/fx/` holds daily
+exchange rates of seven currencies against the U.S. dollar (EUR, GBP, JPY,
+CHF, CAD, AUD, SEK; 1 December 2021 to 30 November 2026, 1,249 dates) from the
+Federal Reserve Board's H.10 release. Source: Board of Governors of the Federal
+Reserve System (US), *H.10 Foreign Exchange Rates*,
+https://www.federalreserve.gov/releases/h10/, fetched 17 December 2026; public
+domain per the Board's website disclaimer, which also gives no warranty of
+accuracy. The snapshot is committed with its SHA-256
+(`d80b6983...221424a7`, checked by the tests), so nothing is downloaded;
+`data/fx/fetch_h10.py` rebuilds it but may stop working after March 2027,
+when the Board retires its data download packages (`data/fx/README.md`).
+This is an FX book, not equities: a U.S. investor long USD 1M of each currency.
+
+```sh
+./build/mcr_calibrate data/fx/h10_daily_2021-12-01_2026-11-30.csv \
+    --per-usd JPY,CHF,CAD,SEK --job examples/fx-book.job   # report on stdout
+./build/mcr_risk single examples/fx-book.job               # 10-day VaR/CVaR, 10M paths
+```
+
+`mcr_calibrate` estimates vols and correlations from the daily log returns
+with `calibrate_gbm` and writes the job; the drift is set to zero because five
+years pin it down only to about +-3% to +-5% a year (one standard error).
+Annualised vols come out at 6.0% (CAD) to 11.3% (SEK), correlations at 0.31
+(JPY-CAD) to 0.82 (EUR-SEK). Output in
+`bench/results/apple-m4-fx-calibration.txt` and `apple-m4-fx-book-risk.txt`.
+
+**The model's normality assumption does not hold for these returns.** Every
+currency's daily log returns reject normality by Jarque-Bera (p below 1e-19),
+with excess kurtosis 1.2 (SEK) to 4.0 (JPY), and more large moves than a
+normal gives:
+
+| | EUR | GBP | JPY | CHF | CAD | AUD | SEK | normal |
+|---|---|---|---|---|---|---|---|---|
+| Excess kurtosis | 1.46 | 3.14 | 3.98 | 3.41 | 1.69 | 3.34 | 1.16 | 0 |
+| Days beyond 3 s.d. (of 1,248) | 14 | 17 | 25 | 16 | 10 | 9 | 12 | 3.4 |
+| Days beyond 4 s.d. | 1 | 6 | 5 | 3 | 2 | 2 | 3 | 0.08 |
+
+One-day VaR / CVaR of the book in USD, three ways:
+
+| Confidence | Engine, calibrated GBM (4M paths) | Delta-normal | Historical simulation (same returns) |
+|---|---|---|---|
+| 95% | 52,306 / 65,519 | 52,419 / 65,735 | 50,660 / 66,815 (63 worst days) |
+| 99% | 73,892 / 84,488 | 74,137 / 84,936 | 79,849 / 88,611 (13 worst days) |
+
+At 95% the three agree within 4% (VaR) and 2% (CVaR). At 99% historical
+simulation gives an 8% higher VaR and 5% higher CVaR than the GBM model,
+consistent with the fat tails above; it rests on the 13 worst days of five
+years, so that gap is itself uncertain, and nothing here backtests either
+model. The 10-day job gives VaR 231,228 at 99% and 304,810 at 99.9%
+(10M paths), under the same GBM assumptions. The same job run in the Docker
+image (GCC 13 on Linux, arm64) prints a report identical to the last hex digit
+(`bench/results/docker-gcc13-arm64-fx-book-risk.txt`), as does the Python
+module (`notebooks/fx_var.ipynb`).
+
+### Covariance recovery
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/covariance-dark.svg">
+  <img alt="Covariance estimator error against observations on log axes: the relative Frobenius error falls from 0.19 at 100 rows to 0.0017 at 1M, on the theoretical 1/sqrt(T) line" src="docs/img/covariance-light.svg">
+</picture>
+
+Five synthetic assets (daily vols 1% to 3%, correlations -0.2 to 0.7), 50
+independent series at each length (`study-covariance`). The median relative
+Frobenius error `||S - Sigma|| / ||Sigma||` falls from 0.19 at 100 rows to
+0.0017 at 1M, and its RMS over the 50 series is within 8% of the Gaussian
+theory `sqrt(sum_ij (Sigma_ij^2 + Sigma_ii Sigma_jj) / (T - 1)) / ||Sigma||` at
+every length. The largest correlation error follows the same `1/sqrt(T)` line:
+0.046 at 1,000 rows (about four years of daily data), 0.0016 at 1M.
 
 ### Tail memory
 
@@ -539,7 +767,7 @@ Each option adds about 20 ns per path (a log and two `norm_cdf`), one thread:
 
 A short straddle (`examples/option-book.job`: 100 calls and 130 puts written
 at the money, three months, vol 30%, 10 days) loses whichever way the stock
-moves; at 99.9% its loss tail is 46% falls and 54% rises. RMS error over 200
+moves. RMS error over 200
 runs of 100k paths against the exact values, and time per run (the mixture's
 includes its pilot fit):
 
@@ -552,42 +780,83 @@ includes its pilot fit):
 The single shift follows the book's delta to one side and almost never samples
 the other, so it misses half of the tail and is worse than plain sampling.
 The mixture finds a design point on each side and puts a component on each.
-A 1:1 straddle's tail at 99.9% is 99% rises, because the lognormal makes rises
-larger, so one side would be enough there.
 
 Raw output, in `bench/results/`: `apple-m4-*.{txt,json}` for the M4
 (`same-session-step1` to `step3` for the single-thread table, `step2-threads`,
 `step3-simd`, `step4-variance-reduction`, `step4-risk-antithetic`,
 `step4-risk-importance`, `step4-risk-shift-mixture`, `step5-tail-memory`,
-`step6-shards` and `step7-options`),
-and `apple-a18-pro-*` for the first step 1 run on the A18 Pro (`step1-risk`;
-`baseline` is an earlier run of its first three rows, within 5%).
+`step6-shards` and `step7-options`), plus the study CSVs, the scaling CSV and
+the FX outputs; `docker-gcc13-arm64-fx-book-risk.txt` is the FX job in the
+Docker image. `apple-a18-pro-*` are early runs on another machine, kept for the record but
+not quoted here.
 
 ## Build and test
 
+Needs CMake 3.20+ and a C++20 compiler (GCC 12+, Clang 15+ or Apple Clang 15+).
+The first configure downloads GoogleTest and Google Benchmark. The commands
+use CMake's default generator (Make); add `-G Ninja` to any configure line if
+you have Ninja.
+
 ```sh
-cmake -S . -B build -G Ninja
-cmake --build build
-./build/mcr_tests
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build          # or ./build/mcr_tests
 ./build/mcr_cli                 # prices an ATM call/put, prints MC vs Black-Scholes
 ./build/mcr_bench
 ./build/mcr_tail_memory bounded plain 100000000   # peak memory of one risk run
 ./build/mcr_risk run examples/ten-assets.job --shards 10   # sharded risk run
 # sanitizers
-cmake -S . -B build-asan -G Ninja -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
-cmake -S . -B build-tsan -G Ninja -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
+cmake -S . -B build-asan -DMCR_SANITIZE=ON -DMCR_BUILD_BENCH=OFF
+cmake -S . -B build-tsan -DMCR_TSAN=ON -DMCR_BUILD_BENCH=OFF
 # the unfused muladd path on FMA hardware (what baseline x86-64 runs)
-cmake -S . -B build-nofma -G Ninja -DCMAKE_CXX_FLAGS=-DMCR_NO_FMA -DMCR_BUILD_BENCH=OFF
+cmake -S . -B build-nofma -DCMAKE_CXX_FLAGS=-DMCR_NO_FMA -DMCR_BUILD_BENCH=OFF
+# the OpenMP backend of the thread pool (see below)
+cmake -S . -B build-omp -DMCR_OPENMP=ON
 ```
 
+**OpenMP.** `-DMCR_OPENMP=ON` adds `ThreadPool::Backend::openmp`. GCC and
+Clang on Linux need nothing else. Apple Clang has no OpenMP runtime: run
+`brew install libomp` once, and CMake finds it (`brew --prefix libomp`).
+
 ASan built by Apple Clang 17 hangs at startup on macOS 26 (in the runtime, before
-`main`), so the ASan runs happen on Linux. TSan works on macOS (Apple Clang 21).
+`main`), so the ASan runs happen on Linux. TSan works on macOS (Apple Clang 21). TSan
+covers the std::thread backend only: OpenMP runtimes as packaged (Homebrew
+libomp, libgomp) are not built for TSan, which then reports false races
+across the region's closing barrier.
 CI builds and tests with GCC and Clang in Release, under ASan+UBSan and under
-TSan, plus GCC with `-march=native` for the FMA path on x86
+TSan, plus GCC with `-march=native` for the FMA path on x86 and GCC and
+Clang with the OpenMP backend, and builds the Python module with `pip install .` and runs its tests
 (`.github/workflows/ci.yml`).
 
+The Python module: `pip install .` (scikit-build-core runs this CMake with
+`MCR_PYTHON=ON`; add `-C cmake.define.MCR_OPENMP=ON` for the OpenMP backend),
+then `python -m unittest discover -s python/tests`. Configuring with `-DMCR_PYTHON=ON` by hand needs pybind11 installed and
+puts the module in `python/mcrisk/`.
+
+**Install.** `cmake --install build --prefix <dir>` installs the headers, the
+tools (`mcr_risk`, `mcr_calibrate`, `mcr_cli`) and a CMake package, so another
+project can use the library with
+
+```cmake
+find_package(mcr 0.1 REQUIRED)   # with -DCMAKE_PREFIX_PATH=<dir>
+target_link_libraries(my_app PRIVATE mcr::mcr)
+```
+
+`examples/consumer/` is such a project; CI installs and builds it in every
+Release job. An install with `MCR_OPENMP=ON` makes `find_package(mcr)` look
+for OpenMP too (on Apple Clang, in Homebrew's libomp).
+
+**Docker.** `docker build -t mc-risk .` builds the library in Ubuntu 24.04
+with GCC, runs the full test suite (the build fails if a test does), and
+leaves an image with the installed library, the tools, a compiler and CMake:
+`docker run --rm mc-risk` runs `mcr_cli`, and the examples and the FX data
+are in `/usr/local/share/mcr`. `--build-arg OPENMP=ON` adds the OpenMP
+backend.
+
 Regenerating the figures needs matplotlib (`python3 -m pip install matplotlib
-numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`.
+numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`,
+which reads only `bench/results/`. To rerun the studies as well:
+`bench/run_studies.sh build`.
 
 ## What the tests check
 
@@ -694,6 +963,15 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   or corrupted file (twice) is retried and the report is unchanged; a shard
   that keeps failing ends the run with an error; shards run by hand merge in
   any order; a missing shard or one from another job is refused
+- OpenMP backend (in an `MCR_OPENMP` build): every task runs exactly once for
+  1 to 8 threads; pools of 2 and 6 used in turn each stay within their own
+  size; the first exception is rethrown and the pool is reused; nested calls
+  from either backend into either backend run inline on the calling thread;
+  `price_gbm` (plain, and antithetic with a control variate) and
+  `simulate_risk` (plain and importance-sampled VaR, CVaR and moments) give the
+  same bits as the std::thread pool and as no pool, for 1, 2, 3, 4 and 8
+  threads. Without `MCR_OPENMP`, asking for the backend throws an error that
+  names the CMake option
 - Golden values: price, P&L moments, VaR and CVaR bits (plain,
   importance-sampled at 99.9%, a shift mixture on a short basket, and a book
   with calls, puts and a straddle, plain and mixture) recorded
@@ -701,6 +979,24 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   checked on x86-64 in CI
 - `norm_inv` round-trips through `norm_cdf` to 1e-12 relative tail mass, from
   p = 1e-300 to 1 - 1e-10
+- Delta-normal: `gaussian_tail_risk` matches the standard normal's quantiles
+  and tail means to 1e-13, shifts with the mean and scales with the sd; the
+  one-asset and two-asset cases equal the hand formulas; books with options
+  are refused. The engine's VaR on a 10-asset long/short book (4M paths)
+  converges to it as the horizon shrinks: the gap falls more than 2.5x for
+  each tenfold cut in `h` (3.9% at 10 days, 1.2% at 1 day, 0.2% at 0.1 day)
+  and is within 0.5% at 0.01 day
+- Return series: the covariance accumulator matches a two-pass computation and
+  is exactly symmetric, and a merge matches sequential adds; synthetic returns
+  are bit-identical with no pool and 1, 2, 3 and 8 threads, and a shorter
+  series is a prefix of a longer one; at 200k rows every covariance entry is
+  within 4.5 of its sampling standard deviations,
+  `sqrt((Sigma_ij^2 + Sigma_ii Sigma_jj) / (T - 1))`, of the truth; the
+  relative Frobenius error times `sqrt(T)` stays within 0.4 to 1.8 of its
+  expected value from 1k to 1M rows; a linear book on 2M Gaussian rows has
+  VaR and CVaR within 4 standard errors of `gaussian_tail_risk` at 95%, 99%
+  and 99.9%; `calibrate_gbm` recovers vols, drifts and correlations of a
+  simulated GBM within 4 standard errors, and its output is a valid model
 
 ## Known limitations
 
@@ -720,8 +1016,7 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   (fixed trip counts vectorise better; it is under 0.4% of a 16384-path chunk).
 - `simulate_pnl` allocates one SoA price buffer per call (per chunk, with a
   pool); it does not show in profiles.
-- Importance sampling sorts its 65k-value bracketing sample on one thread
-  (about 3 ms).
+- Importance sampling sorts its 65k-value bracketing sample on one thread.
 - Options are European, on one asset each, revalued with Black-Scholes at the
   asset's own constant vol and one flat rate: no smile, no vol or rate
   scenarios, no early exercise, no dividends. The exact ground truth covers
@@ -735,6 +1030,11 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
   all of them: books with many equally likely loss directions (a large short
   basket) get little from it. Shifts change only the mean, not the covariance,
   so a broad tail region (a 10-asset short basket at 99%) is fitted poorly.
+
+## Licence and citation
+
+MIT licence (`LICENSE`). To cite mc-risk, use the metadata in `CITATION.cff`
+(GitHub's "Cite this repository" button reads it).
 
 ## Roadmap
 
@@ -751,4 +1051,8 @@ numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.p
 7. Options in the portfolio: done (European calls and puts revalued with
    Black-Scholes at the horizon, own `norm_cdf`, exact ground truth for
    one-asset option books; the mixture handles short straddles)
-8. Optional: CUDA backend (needs an NVIDIA machine to build and test)
+8. Validation and packaging: done (studies against closed forms, delta-normal
+   VaR, covariance estimation and calibration, an OpenMP backend with a
+   scaling study, a real-data FX example, Python bindings, install rules,
+   Dockerfile, citation file)
+9. Optional: CUDA backend (needs an NVIDIA machine to build and test)
