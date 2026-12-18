@@ -7,6 +7,9 @@
 #
 # GraphQL (and GraphiQL in a browser): http://localhost:4000/graphql.
 # Postgres is on localhost:5433 (mcr/mcr).
+#
+# Local only: published ports are bound to 127.0.0.1, so other machines cannot
+# reach them, and the mcr/mcr login is a throwaway for this stack alone.
 
 x-gcp-env: &gcp-env
   GCP_PROJECT: mc-risk-local
@@ -21,7 +24,7 @@ services:
       POSTGRES_USER: mcr
       POSTGRES_PASSWORD: mcr
       POSTGRES_DB: mcr
-    ports: ["${MCR_PG_PORT:-5433}:5432"]  # 5433: leaves a local Postgres on 5432 alone
+    ports: ["127.0.0.1:${MCR_PG_PORT:-5433}:5432"]  # 5433: leaves a local Postgres on 5432 alone
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "mcr"]
@@ -63,7 +66,7 @@ services:
     environment:
       DATABASE_URL: postgresql://mcr:mcr@postgres:5432/mcr
       CORS_ORIGIN: http://localhost:5173
-    ports: ["4000:4000"]
+    ports: ["127.0.0.1:4000:4000"]
     depends_on:
       postgres: { condition: service_healthy }
 

@@ -6,3 +6,17 @@ __pycache__/
 .ipynb_checkpoints/
 python/mcrisk/_core*.so
 *.egg-info/
+# Secrets and infrastructure state: never commit these.
+.env
+.env.*
+*.tfstate
+*.tfstate.backup
+*.tfvars
+.terraform/
+credentials*.json
+service-account*.json
+*.pem
+*.key
+*.p12
+id_rsa*
+kubeconfig
