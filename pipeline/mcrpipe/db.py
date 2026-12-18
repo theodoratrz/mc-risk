@@ -32,6 +32,8 @@ def apply_schema(cfg: Config) -> bool:
         exists = conn.execute("select to_regclass('public.runs') is not null as e").fetchone()["e"]
         if not exists:
             conn.execute(SCHEMA.read_text())
+        # Added after the first release of the schema; null means not checked.
+        conn.execute("alter table reports add column if not exists verified boolean")
         conn.execute(BACKTEST_SCHEMA.read_text())
         return not exists
 

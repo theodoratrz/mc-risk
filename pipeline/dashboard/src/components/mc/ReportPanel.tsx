@@ -1,4 +1,4 @@
-import { Check, ChevronRight, Copy, ShieldCheck } from "lucide-react";
+import { Check, ChevronRight, Copy, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import type { Exact, Report } from "@/data";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -38,14 +38,32 @@ function Metric({ label, v, big }: { label: string; v: Exact; big?: boolean }) {
   );
 }
 
+/** What `coordinator --verify` found, if it ran: only a stored check earns the badge. */
+function Verification({ verified }: { verified: boolean | null }) {
+  if (verified === true)
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-sm border border-state-done/40 bg-state-done/10 px-2 py-1 text-xs font-medium text-state-done">
+        <ShieldCheck className="size-3.5" /> bit-identical to a single-process run <Check className="size-3.5" />
+      </span>
+    );
+  if (verified === false)
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-sm border border-state-dead/40 bg-state-dead/10 px-2 py-1 text-xs font-medium text-state-dead">
+        <ShieldAlert className="size-3.5" /> differs from a single-process run
+      </span>
+    );
+  return (
+    <span title="submit with --verify to check against one process" className="rounded-sm border border-border px-2 py-1 text-xs text-muted-foreground">
+      not verified
+    </span>
+  );
+}
+
 export function ReportPanel({ report }: { report: Report }) {
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1.5 rounded-sm border border-state-done/40 bg-state-done/10 px-2 py-1 text-xs font-medium text-state-done">
-          <ShieldCheck className="size-3.5" /> bit-identical to a single-process run <Check className="size-3.5" />
-        </span>
-        <span className="text-xs text-muted-foreground">exact merge: identical hex for any shard count</span>
+        <Verification verified={report.verified} />
       </div>
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
         {report.tails.flatMap((t) => [

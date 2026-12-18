@@ -11,6 +11,7 @@ graphql(`
     tailValuesKept
     tails { confidence size var { value hex } cvar { value hex } }
     raw
+    verified
   }
 `);
 

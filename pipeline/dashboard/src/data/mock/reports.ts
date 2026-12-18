@@ -17,6 +17,8 @@ export const REPORTS: Record<JobName, Report> = {
       { confidence: 0.99, size: 200_000, var: ex(53.215777795618095, "0x1.a9b9e9b57b0fcp+5"), cvar: ex(60.907030303548723, "0x1.e741991a91c82p+5") },
       { confidence: 0.999, size: 20_000, var: ex(70.478344635479843, "0x1.19e9d32d16697p+6"), cvar: ex(76.740872244525519, "0x1.32f6a736b3014p+6") },
     ],
+    // The simulated runs are not checked against one process.
+    verified: null,
     raw: `pnl.count 20000000
 pnl.mean 0x1.fc2d64ea2e7b8p+0 1.9850676604969362
 pnl.variance 0x1.26f0f5f003029p+9 589.88250541827176
@@ -43,6 +45,8 @@ tail_values_kept 260266
       { confidence: 0.99, size: 3_761_010, var: ex(599.12116634945926, "0x1.2b8f82610226dp+9"), cvar: ex(767.8544136910856, "0x1.7fed5d6d863bdp+9") },
       { confidence: 0.999, size: 2_715_762, var: ex(985.76066457671811, "0x1.ece15d74f41d7p+9"), cvar: ex(1144.7199314069856, "0x1.1e2e135b2e177p+10") },
     ],
+    // The simulated runs are not checked against one process.
+    verified: null,
     raw: `pnl.count 0
 pnl.mean 0x0p+0 0
 pnl.variance 0x0p+0 0

@@ -82,15 +82,18 @@ The screenshots below are of the dashboard reading the local stack on this
 machine. The runs page lists every stored run; the lightning count is the
 number of faults injected into a run on purpose:
 
-![Runs page: ten stored runs of the ten-assets and option-book jobs, with status, shards, paths, elapsed time and 99% and 99.9% VaR; one run failed, the rest are done](docs/img/dashboard-runs.png)
+![Runs page: eleven stored runs of the ten-assets and option-book jobs, with status, shards, paths, elapsed time and 99% and 99.9% VaR; one run failed, the rest are done](docs/img/dashboard-runs.png)
 
 A run's page shows its shards, which worker ran each, the event log and the
 report with every number's exact bits. This 20M-path run was cut into 16
 shards and told to crash the worker on shard 3 and make shard 7 fail
 (`--chaos`): both were retried, and the merged report has the same bits as a
-4-shard run of the same job, every hex digit:
+4-shard run of the same job, every hex digit. It was submitted with
+`--verify`, which also runs the job in one process and stores whether the
+reports match; the badge shows only when that stored check passed, and a run
+submitted without it says "not verified":
 
-![Run page of a 16-shard ten-assets run: shards 3 and 7 marked retried, a worker lane that died on shard 3, the event log with the lost attempt and its retry, and the report with VaR, CVaR, mean, variance and their hex bits](docs/img/dashboard-run.png)
+![Run page of a 16-shard ten-assets run: shards 3 and 7 marked retried, a worker lane that died on shard 3, the event log with the lost attempt and its retry, and the report with VaR, CVaR, mean, variance and their hex bits, marked bit-identical to a single-process run by the stored --verify check](docs/img/dashboard-run.png)
 
 The backtest page tests the engine's one-day 99% VaR on real data, the FX book
 from [Real data: an FX book](#real-data-an-fx-book) with USD 1M in each

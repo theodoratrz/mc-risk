@@ -66,6 +66,11 @@ type Report {
   tails: [Tail!]!
   "The report exactly as mcr_risk merge printed it."
   raw: String!
+  """
+  Whether coordinator --verify found a one-process run gives the same report,
+  bit for bit; null when the run was not checked.
+  """
+  verified: Boolean
 }
 
 type Progress {
