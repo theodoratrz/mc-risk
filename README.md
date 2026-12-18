@@ -162,6 +162,10 @@ r["var"], r["cvar"]
 
 ### Reproducibility
 
+Figures (`docs/img/`) and raw results (`bench/results/`) are generated, not
+edited by hand: `bench/run_studies.sh build` reruns the studies and
+`python3 docs/plots/make_plots.py` redraws every figure from `bench/results/`.
+
 - **Counter-based RNG** (`mcr/philox.hpp`): Philox4x32-10, implemented from the
   Random123 paper and checked against its reference vectors with `static_assert`.
   Path `i` uses stream `i`, so there is no shared RNG state to synchronise.

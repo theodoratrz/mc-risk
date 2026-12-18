@@ -1,0 +1,4 @@
+# Generated files: collapsed in GitHub diffs and left out of language stats.
+# docs/img is drawn by docs/plots/make_plots.py; bench/results is raw output.
+docs/img/*.svg linguist-generated -diff
+bench/results/** linguist-generated
