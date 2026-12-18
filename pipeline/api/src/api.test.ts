@@ -29,6 +29,9 @@ async function gql(query: string, variables: Record<string, unknown> = {}) {
 
 const ids: string[] = [];
 
+// After every describe block in this file.
+afterAll(() => pool.end());
+
 async function insertRun(fields: { name: string; status: string; chaos?: object }) {
   // The largest bigint seed: past 2^53, so it must come back as an exact string.
   const { rows } = await pool.query<{ id: string }>(
@@ -82,7 +85,6 @@ describe.skipIf(!reachable)("GraphQL API", () => {
 
   afterAll(async () => {
     await pool.query("delete from runs where id = any($1::uuid[])", [ids]);
-    await pool.end();
   });
 
   it("returns a run with its shards, progress, chaos and report", async () => {
@@ -211,5 +213,79 @@ describe.skipIf(!reachable)("GraphQL API", () => {
     expect(JSON.parse(line.slice(5)).data.shardEvents).toEqual({
       runId: done, shard: 2, attempt: 1, kind: "STARTED", at: "2026-12-12T10:00:00.000Z",
     });
+  });
+});
+
+const backtestTables = await pool
+  .query("select 1 from backtests limit 1")
+  .then(() => true)
+  .catch(() => false);
+
+describe.skipIf(!backtestTables)("GraphQL API: backtest", () => {
+  let id: string;
+
+  beforeAll(async () => {
+    const { rows } = await pool.query<{ id: string }>(
+      `insert into backtests (name, data_file, data_sha256, assets, notional, window_days,
+                              confidence, paths, seed)
+       values ('api-test', 'prices.csv', 'abc', '{EUR,GBP}', 1e6, 250, 0.99, 200000,
+               9223372036854775807)
+       returning id`,
+    );
+    id = rows[0]!.id;
+    await pool.query(
+      `insert into backtest_models (backtest_id, model, days, breaches, expected, kupiec_p,
+                                    last250_breaches, zone)
+       values ($1, 'gbm', 2, 1, 0.02, 0.0123, 1, 'green'),
+              ($1, 'historical', 2, 0, 0.02, 0.97, 0, 'green')`,
+      [id],
+    );
+    await pool.query(
+      `insert into backtest_days (backtest_id, model, day, var, pnl, breach)
+       values ($1, 'gbm', '2026-01-02', 100.5, -120.25, true),
+              ($1, 'gbm', '2025-12-31', 99, 10, false),
+              ($1, 'historical', '2025-12-31', 98, 10, false)`,
+      [id],
+    );
+  });
+
+  afterAll(async () => {
+    await pool.query("delete from backtests where id = $1", [id]);
+  });
+
+  const query = `query ($id: ID) {
+    backtest(id: $id) {
+      id name dataFile dataSha256 assets notional window confidence paths seed
+      models { model days breaches expected kupiecP last250Breaches zone
+               series { date var pnl breach } }
+    }
+  }`;
+
+  it("returns a backtest by id, models in order and days by date", async () => {
+    const { data, errors } = await gql(query, { id });
+    expect(errors).toBeUndefined();
+    expect(data.backtest).toMatchObject({
+      id, name: "api-test", dataFile: "prices.csv", dataSha256: "abc", assets: ["EUR", "GBP"],
+      notional: 1e6, window: 250, confidence: 0.99, paths: 200000,
+      seed: "9223372036854775807",
+    });
+    const [gbm, hist] = data.backtest.models;
+    expect(gbm).toMatchObject({
+      model: "GBM", days: 2, breaches: 1, kupiecP: 0.0123, last250Breaches: 1, zone: "GREEN",
+    });
+    // Dates come back as written, whatever the server's time zone.
+    expect(gbm.series).toEqual([
+      { date: "2025-12-31", var: 99, pnl: 10, breach: false },
+      { date: "2026-01-02", var: 100.5, pnl: -120.25, breach: true },
+    ]);
+    expect(hist.model).toBe("HISTORICAL");
+    expect(hist.series).toHaveLength(1);
+  });
+
+  it("returns the latest without an id, and null for an unknown one", async () => {
+    expect((await gql(query)).data.backtest.id).toBe(id);
+    expect((await gql(query, { id: "00000000-0000-0000-0000-000000000000" })).data.backtest)
+      .toBeNull();
+    expect((await gql(query, { id: "not-a-uuid" })).data.backtest).toBeNull();
   });
 });

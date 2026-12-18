@@ -127,10 +127,70 @@ type Run {
   report: Report
 }
 
+"How a backtest forecast each day's VaR."
+enum BacktestModelKind {
+  "Correlated GBM calibrated on the window, VaR by Monte Carlo (mcr_risk)."
+  GBM
+  "Historical simulation: today's book under each of the window's daily moves."
+  HISTORICAL
+}
+
+"The Basel traffic light for 250 days at 99%: 0-4 breaches green, 5-9 yellow, 10+ red."
+enum TrafficLight {
+  GREEN
+  YELLOW
+  RED
+}
+
+type BacktestDay {
+  "The day whose P&L is tested (YYYY-MM-DD); the VaR is from the close before."
+  date: String!
+  var: Float!
+  pnl: Float!
+  "The loss exceeded the VaR."
+  breach: Boolean!
+}
+
+type BacktestModel {
+  model: BacktestModelKind!
+  days: Int!
+  breaches: Int!
+  "days x (1 - confidence)."
+  expected: Float!
+  "Kupiec's proportion-of-failures test over all days."
+  kupiecP: Float!
+  last250Breaches: Int!
+  "Of the last 250 days."
+  zone: TrafficLight!
+  series: [BacktestDay!]!
+}
+
+"A rolling VaR backtest of a book on a price history (coordinator backtest)."
+type Backtest {
+  id: ID!
+  name: String!
+  "The price CSV and its SHA-256."
+  dataFile: String!
+  dataSha256: String!
+  assets: [String!]!
+  "USD held in each asset."
+  notional: Float!
+  "Calibration window, trading days."
+  window: Int!
+  confidence: Float!
+  "Monte Carlo paths per day (GBM model)."
+  paths: Float!
+  seed: String!
+  createdAt: DateTime!
+  models: [BacktestModel!]!
+}
+
 type Query {
   "Most recent first."
   runs(limit: Int = 50, status: RunStatus): [Run!]!
   run(id: ID!): Run
+  "The backtest with this id, or the latest."
+  backtest(id: ID): Backtest
 }
 
 type RunUpdate {

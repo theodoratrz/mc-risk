@@ -86,6 +86,41 @@ export interface ProgressRow {
   failed: number;
 }
 
+export type BacktestModelDb = "gbm" | "historical";
+export type ZoneDb = "green" | "yellow" | "red";
+
+export interface BacktestRow {
+  id: string;
+  name: string;
+  data_file: string;
+  data_sha256: string;
+  assets: string[];
+  notional: number;
+  window_days: number;
+  confidence: number;
+  paths: number;
+  seed: string;
+  created_at: Date;
+}
+
+export interface BacktestModelRow {
+  backtest_id: string;
+  model: BacktestModelDb;
+  days: number;
+  breaches: number;
+  expected: number;
+  kupiec_p: number;
+  last250_breaches: number;
+  zone: ZoneDb;
+}
+
+export interface BacktestDayRow {
+  day: string; // YYYY-MM-DD: selected as text, so no time zone can shift it
+  var: number;
+  pnl: number;
+  breach: boolean;
+}
+
 const RUN_COLUMNS = `id, name, job, paths, seed::text as seed, shards, round, widen, chaos, status,
                      error, created_at, finished_at`;
 
@@ -139,6 +174,43 @@ export async function listTails(pool: pg.Pool, runId: string): Promise<TailRow[]
     `select run_id, confidence, size, var_hex, cvar_hex from tails where run_id = $1
       order by confidence`,
     [runId],
+  );
+  return rows;
+}
+
+/** The backtest with this id, or the latest one when id is null. */
+export async function getBacktest(pool: pg.Pool, id: string | null): Promise<BacktestRow | null> {
+  if (id != null && !isUuid(id)) return null;
+  const { rows } = await pool.query<BacktestRow>(
+    `select id, name, data_file, data_sha256, assets, notional, window_days, confidence, paths,
+            seed::text as seed, created_at
+       from backtests where $1::uuid is null or id = $1
+      order by created_at desc, id limit 1`,
+    [id],
+  );
+  return rows[0] ?? null;
+}
+
+export async function listBacktestModels(
+  pool: pg.Pool,
+  backtestId: string,
+): Promise<BacktestModelRow[]> {
+  const { rows } = await pool.query<BacktestModelRow>(
+    "select * from backtest_models where backtest_id = $1 order by model",
+    [backtestId],
+  );
+  return rows;
+}
+
+export async function listBacktestDays(
+  pool: pg.Pool,
+  backtestId: string,
+  model: BacktestModelDb,
+): Promise<BacktestDayRow[]> {
+  const { rows } = await pool.query<BacktestDayRow>(
+    `select to_char(day, 'YYYY-MM-DD') as day, var, pnl, breach from backtest_days
+      where backtest_id = $1 and model = $2 order by day`,
+    [backtestId, model],
   );
   return rows;
 }

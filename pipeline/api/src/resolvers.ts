@@ -2,7 +2,10 @@ import { GraphQLError, GraphQLScalarType, Kind, type ValueNode } from "graphql";
 import { filter, pipe } from "graphql-yoga";
 
 import {
+  getBacktest,
   getRun,
+  listBacktestDays,
+  listBacktestModels,
   listEvents,
   listRuns,
   listShards,
@@ -70,6 +73,27 @@ export const resolvers: Resolvers = {
     runs: (_, { limit, status }, { pool }) =>
       listRuns(pool, limit ?? 50, status ? (status.toLowerCase() as RunStatusDb) : null),
     run: (_, { id }, { pool }) => getRun(pool, id),
+    backtest: (_, { id }, { pool }) => getBacktest(pool, id ?? null),
+  },
+
+  Backtest: {
+    dataFile: (b) => b.data_file,
+    dataSha256: (b) => b.data_sha256,
+    window: (b) => b.window_days,
+    createdAt: (b) => b.created_at,
+    models: (b, _, { pool }) => listBacktestModels(pool, b.id),
+  },
+
+  BacktestModel: {
+    model: (m) => upper(m.model),
+    kupiecP: (m) => m.kupiec_p,
+    last250Breaches: (m) => m.last250_breaches,
+    zone: (m) => upper(m.zone),
+    series: (m, _, { pool }) => listBacktestDays(pool, m.backtest_id, m.model),
+  },
+
+  BacktestDay: {
+    date: (d) => d.day,
   },
 
   Run: {
