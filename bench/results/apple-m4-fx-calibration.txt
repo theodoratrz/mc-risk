@@ -1,0 +1,40 @@
+Calibration from data/fx/h10_daily_2021-12-01_2026-11-30.csv: 7 assets, 2021-12-01 to 2026-11-30, 1248 daily log returns (4.95 years)
+Inverted to USD per unit: JPY CHF CAD SEK
+
+asset   spot (USD)       vol        drift +- 1 s.e.
+EUR         1.0868     7.57%     -0.54% +-  3.40%
+GBP         1.3024     8.40%     -0.08% +-  3.78%
+JPY     0.00626017    10.33%     -6.49% +-  4.64%
+CHF        1.18694     8.17%     +2.10% +-  3.67%
+CAD       0.699937     6.04%     -2.07% +-  2.72%
+AUD         0.6605    10.31%     -1.02% +-  4.63%
+SEK      0.0970026    11.28%     -1.93% +-  5.07%
+
+Correlation of daily log returns:
+          EUR    GBP    JPY    CHF    CAD    AUD    SEK
+EUR     1.000  0.789  0.480  0.758  0.620  0.657  0.822
+GBP     0.789  1.000  0.456  0.646  0.624  0.698  0.742
+JPY     0.480  0.456  1.000  0.577  0.306  0.392  0.406
+CHF     0.758  0.646  0.577  1.000  0.551  0.563  0.652
+CAD     0.620  0.624  0.306  0.551  1.000  0.733  0.628
+AUD     0.657  0.698  0.392  0.563  0.733  1.000  0.714
+SEK     0.822  0.742  0.406  0.652  0.628  0.714  1.000
+
+Normality of daily log returns (a normal has skew 0, excess kurtosis 0, and
+3.4 values beyond 3 s.d. and 0.08 beyond 4 s.d. in 1248; Jarque-Bera p-value
+= exp(-JB/2), chi-squared with 2 degrees of freedom):
+asset     skew  ex. kurt.           JB          p   >3 s.d.   >4 s.d.
+EUR     +0.217      1.459        120.4   7.12e-27        14         1
+GBP     +0.017      3.142        513.5  3.17e-112        17         6
+JPY     +0.710      3.975        926.5  6.55e-202        25         5
+CHF     +0.773      3.408        728.3  7.04e-159        16         3
+CAD     +0.145      1.686        152.3   8.62e-34        10         2
+AUD     -0.308      3.340        599.7  5.83e-131         9         2
+SEK     +0.315      1.159         90.5   2.23e-20        12         3
+
+One-day VaR / CVaR of the book (USD 1000000 long in each), drift zero:
+confidence         engine (4M paths)             delta-normal    historical simulation
+0.95              52306 /      65519       52419 /      65735       50660 /      66815  (63 worst days)
+0.99              73892 /      84488       74137 /      84936       79849 /      88611  (13 worst days)
+
+Wrote examples/fx-book.job (horizon 10 trading days)

@@ -1,0 +1,12 @@
+# find_package(mcr) gives the header-only target mcr::mcr.
+@PACKAGE_INIT@
+
+set(MCR_OPENMP @MCR_OPENMP@)
+if(MCR_OPENMP)
+  include(CMakeFindDependencyMacro)
+  include("${CMAKE_CURRENT_LIST_DIR}/mcrOpenMPHints.cmake")
+  find_dependency(OpenMP COMPONENTS CXX)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/mcrTargets.cmake")
+check_required_components(mcr)

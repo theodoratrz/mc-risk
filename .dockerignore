@@ -1,0 +1,7 @@
+.git
+.venv
+build*
+pipeline
+**/__pycache__
+**/.ipynb_checkpoints
+python/mcrisk/_core*.so

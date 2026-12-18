@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "mcrisk"
+version = "0.1.0"
+description = "Python bindings for mc-risk: Monte Carlo VaR and CVaR for correlated GBM books"
+readme = "python/README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+
+[tool.scikit-build]
+wheel.packages = ["python/mcrisk"]
+cmake.build-type = "Release"
+build.targets = ["_core"]
+sdist.exclude = [".venv", "build*", "pipeline", "bench/results", "docs"]
+
+[tool.scikit-build.cmake.define]
+MCR_PYTHON = "ON"
+MCR_BUILD_TESTS = "OFF"
+MCR_BUILD_BENCH = "OFF"

@@ -1,0 +1,13 @@
+# docker run --rm mc-risk mcr_risk single /usr/local/share/mcr/examples/fx-book.job (image from ./Dockerfile: ubuntu:24.04, GCC 13.3, Release; linux/arm64 under Docker on Apple M4)
+pnl.count 10000000
+pnl.mean -0x1.3b88f33648fcap+4 -19.720935070086661
+pnl.variance 0x1.2eaf9af5e975cp+33 10156455403.823906
+mean_std_error 0x1.fde838336e695p+4 31.869194222358221
+tail 0.98999999999999999 size 100000
+  var 0x1.c39df3631dfcap+17 231227.90146231494
+  cvar 0x1.01c3aa3d67a9bp+18 263950.65999785968
+tail 0.999 size 10000
+  var 0x1.29aa674d07765p+18 304809.61407648615
+  cvar 0x1.4369f06cc20afp+18 331175.75663806027
+shift_components 0
+tail_values_kept 139046
