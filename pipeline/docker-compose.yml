@@ -1,0 +1,81 @@
+# The pipeline on one machine: Postgres, the Pub/Sub emulator, a fake Cloud
+# Storage server and the shard workers. Run from pipeline/:
+#
+#   docker compose up -d --build --scale worker=4
+#   docker compose run --rm coordinator init
+#   docker compose run --rm coordinator submit jobs/ten-assets.job --shards 16 --verify
+#
+# GraphQL (and GraphiQL in a browser): http://localhost:4000/graphql.
+# Postgres is on localhost:5433 (mcr/mcr).
+
+x-gcp-env: &gcp-env
+  GCP_PROJECT: mc-risk-local
+  PUBSUB_EMULATOR_HOST: pubsub:8085
+  STORAGE_EMULATOR_HOST: http://gcs:4443
+  DATABASE_URL: postgresql://mcr:mcr@postgres:5432/mcr
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: mcr
+      POSTGRES_PASSWORD: mcr
+      POSTGRES_DB: mcr
+    ports: ["${MCR_PG_PORT:-5433}:5432"]  # 5433: leaves a local Postgres on 5432 alone
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mcr"]
+      interval: 2s
+      retries: 20
+
+  pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    command: gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=mc-risk-local
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8085"]
+      interval: 2s
+      retries: 30
+
+  gcs:
+    image: fsouza/fake-gcs-server:latest
+    command: -scheme http -port 4443 -external-url http://gcs:4443 -backend memory
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4443/storage/v1/b"]
+      interval: 2s
+      retries: 20
+
+  worker:
+    build: { context: .., dockerfile: pipeline/Dockerfile }
+    image: mcr-pipeline
+    command: python -m mcrpipe.worker pull
+    environment:
+      <<: *gcp-env
+      SHARD_THREADS: "2"
+    restart: on-failure  # a crashed worker comes back, as Cloud Run would start another
+    depends_on:
+      postgres: { condition: service_healthy }
+      pubsub: { condition: service_healthy }
+      gcs: { condition: service_healthy }
+
+  api:
+    build: api
+    image: mcr-api
+    environment:
+      DATABASE_URL: postgresql://mcr:mcr@postgres:5432/mcr
+      CORS_ORIGIN: http://localhost:5173
+    ports: ["4000:4000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  coordinator:
+    image: mcr-pipeline
+    entrypoint: ["python", "-m", "mcrpipe.coordinator"]
+    environment: *gcp-env
+    profiles: [tools]
+    depends_on:
+      postgres: { condition: service_healthy }
+      pubsub: { condition: service_healthy }
+      gcs: { condition: service_healthy }
+
+volumes:
+  pgdata:

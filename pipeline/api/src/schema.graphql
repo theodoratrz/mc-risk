@@ -1,0 +1,207 @@
+"""
+An ISO 8601 date and time, in UTC.
+"""
+scalar DateTime
+
+"""
+Arbitrary JSON (a run's chaos map).
+"""
+scalar JSON
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  MERGING
+  DONE
+  FAILED
+}
+
+enum ShardStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+}
+
+enum ShardEventKind {
+  "A worker took the shard."
+  STARTED
+  "The shard file is in the bucket."
+  DONE
+  "mcr_risk failed or timed out; the message goes back to the queue."
+  FAILED
+  "The last attempt never reported: its worker died or lost its lease."
+  LOST
+  "Too many failed attempts: the shard was given up on and the run failed."
+  DEAD
+  "Delivered again after it was done (Pub/Sub delivers at least once)."
+  DUPLICATE
+}
+
+"""
+A double as mcr_risk printed it: the hex is exact, value is its decimal reading
+(null when the hex is nan or infinite, which JSON cannot carry).
+"""
+type Exact {
+  value: Float
+  hex: String!
+}
+
+type Tail {
+  confidence: Float!
+  "Paths (or weighted samples) in the tail."
+  size: Float!
+  var: Exact!
+  cvar: Exact!
+}
+
+type Report {
+  "Paths in the plain moments (0 when importance sampled)."
+  paths: Float!
+  mean: Exact!
+  variance: Exact!
+  stdError: Exact!
+  shiftComponents: Int!
+  tailValuesKept: Float!
+  tails: [Tail!]!
+  "The report exactly as mcr_risk merge printed it."
+  raw: String!
+}
+
+type Progress {
+  queued: Int!
+  running: Int!
+  done: Int!
+  failed: Int!
+}
+
+type Shard {
+  index: Int!
+  round: Int!
+  status: ShardStatus!
+  "Attempts that started work this round."
+  attempts: Int!
+  worker: String
+  bytes: Float
+  seconds: Float
+  error: String
+  startedAt: DateTime
+  finishedAt: DateTime
+}
+
+type ShardEvent {
+  id: ID!
+  runId: ID!
+  shard: Int!
+  round: Int!
+  attempt: Int!
+  kind: ShardEventKind!
+  worker: String
+  detail: String
+  at: DateTime!
+}
+
+type Run {
+  id: ID!
+  name: String!
+  status: RunStatus!
+  "The job file."
+  job: String!
+  "Counts as Float: they can pass 2^31, and stay exact up to 2^53."
+  paths: Float!
+  "A 64-bit seed, as a string so it stays exact."
+  seed: String!
+  shardCount: Int!
+  round: Int!
+  widen: String!
+  chaos: JSON!
+  error: String
+  createdAt: DateTime!
+  finishedAt: DateTime
+  "Seconds from submission to the end, or to now while running."
+  elapsedSeconds: Float!
+  progress: Progress!
+  shards: [Shard!]!
+  "Events in order; pass the last id seen to get only newer ones."
+  events(after: ID): [ShardEvent!]!
+  report: Report
+}
+
+"How a backtest forecast each day's VaR."
+enum BacktestModelKind {
+  "Correlated GBM calibrated on the window, VaR by Monte Carlo (mcr_risk)."
+  GBM
+  "Historical simulation: today's book under each of the window's daily moves."
+  HISTORICAL
+}
+
+"The Basel traffic light for 250 days at 99%: 0-4 breaches green, 5-9 yellow, 10+ red."
+enum TrafficLight {
+  GREEN
+  YELLOW
+  RED
+}
+
+type BacktestDay {
+  "The day whose P&L is tested (YYYY-MM-DD); the VaR is from the close before."
+  date: String!
+  var: Float!
+  pnl: Float!
+  "The loss exceeded the VaR."
+  breach: Boolean!
+}
+
+type BacktestModel {
+  model: BacktestModelKind!
+  days: Int!
+  breaches: Int!
+  "days x (1 - confidence)."
+  expected: Float!
+  "Kupiec's proportion-of-failures test over all days."
+  kupiecP: Float!
+  last250Breaches: Int!
+  "Of the last 250 days."
+  zone: TrafficLight!
+  series: [BacktestDay!]!
+}
+
+"A rolling VaR backtest of a book on a price history (coordinator backtest)."
+type Backtest {
+  id: ID!
+  name: String!
+  "The price CSV and its SHA-256."
+  dataFile: String!
+  dataSha256: String!
+  assets: [String!]!
+  "USD held in each asset."
+  notional: Float!
+  "Calibration window, trading days."
+  window: Int!
+  confidence: Float!
+  "Monte Carlo paths per day (GBM model)."
+  paths: Float!
+  seed: String!
+  createdAt: DateTime!
+  models: [BacktestModel!]!
+}
+
+type Query {
+  "Most recent first."
+  runs(limit: Int = 50, status: RunStatus): [Run!]!
+  run(id: ID!): Run
+  "The backtest with this id, or the latest."
+  backtest(id: ID): Backtest
+}
+
+type RunUpdate {
+  id: ID!
+  status: RunStatus!
+  round: Int!
+}
+
+type Subscription {
+  "Every shard event as it happens; one run's only if runId is given."
+  shardEvents(runId: ID): ShardEvent!
+  "A run was submitted or changed status (or round)."
+  runUpdated(id: ID): RunUpdate!
+}
