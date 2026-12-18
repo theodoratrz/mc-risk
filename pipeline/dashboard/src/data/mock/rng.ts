@@ -1,4 +1,4 @@
-/** A small seeded PRNG, so the seeded runs and the backtest look the same on every load. */
+/** A small seeded PRNG, so the seeded runs look the same on every load. */
 export function mulberry32(seed: number) {
   let a = seed >>> 0;
   return () => {

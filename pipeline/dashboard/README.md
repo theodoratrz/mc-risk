@@ -32,4 +32,5 @@ them (`src/data/backend.ts`), chosen by `VITE_API_URL`:
   build and test), so schema drift fails the typecheck.
 - `src/data/mock/`: a simulated pipeline with the same rules as `mcrpipe`: 4 workers, a
   10 s lease, retries, and a dead shard after 3 failures. Its reports are real
-  `mcr_risk merge` output.
+  `mcr_risk merge` output, and its backtest (`backtest.json`) is real
+  `coordinator backtest --json` output on the FX snapshot.

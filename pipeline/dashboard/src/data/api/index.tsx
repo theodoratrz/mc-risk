@@ -4,8 +4,8 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { Client, cacheExchange, fetchExchange, Provider, useQuery, type CombinedError } from "urql";
 import type { Backend } from "../backend";
-import type { Run, RunSummary, RunUpdate, ShardEvent } from "../types";
-import { RunQuery, RunsQuery, RunUpdatedSubscription, ShardEventsSubscription } from "./documents";
+import type { Backtest, Run, RunSummary, RunUpdate, ShardEvent } from "../types";
+import { BacktestQuery, RunQuery, RunsQuery, RunUpdatedSubscription, ShardEventsSubscription } from "./documents";
 import { createConnectionState, createTopic, type Topic } from "./live";
 
 const EMPTY: RunSummary[] = [];
@@ -106,6 +106,14 @@ export function createApiBackend(url: string): Backend {
 
     useRunUpdates(onUpdate) {
       useTopic(runUpdates, onUpdate);
+    },
+
+    useBacktest(): Backtest | null | undefined {
+      // Written once by `coordinator backtest`, so no live updates: load it once.
+      const [result] = useQuery({ query: BacktestQuery });
+      useReportError(result.error?.networkError ? result.error : undefined);
+      if (result.data) return result.data.backtest;
+      return result.error && !result.error.networkError ? null : undefined;
     },
 
     useConnectionError() {

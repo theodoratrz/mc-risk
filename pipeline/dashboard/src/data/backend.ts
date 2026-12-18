@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Run, RunStatus, RunSummary, RunUpdate, ShardEvent, SubmitRunInput } from "./types";
+import type { Backtest, Run, RunStatus, RunSummary, RunUpdate, ShardEvent, SubmitRunInput } from "./types";
 
 /** Where the dashboard's data comes from: the GraphQL API, or the simulated pipeline. */
 export interface Backend {
@@ -14,6 +14,8 @@ export interface Backend {
   useShardEvents(runId: string | undefined, onEvent: (e: ShardEvent) => void): void;
   /** Every run submitted or changing status or round. */
   useRunUpdates(onUpdate: (u: RunUpdate) => void): void;
+  /** The latest VaR backtest: undefined while loading, null if there is none. */
+  useBacktest(): Backtest | null | undefined;
   /** null when connected, else what went wrong. */
   useConnectionError(): string | null;
   /** Starts a run here, or null when runs are submitted from the coordinator's CLI. */

@@ -75,9 +75,40 @@ Postgres); `npm test` runs its tests against the same database.
 ## Dashboard
 
 `dashboard/` (React, TypeScript, urql) shows the runs and, live, each run's shards,
-workers, events and exact report. With the stack up, run `npm install && npm run dev:api`
+workers, events and exact report, and the VaR backtest. With the stack up, run `npm install && npm run dev:api`
 in `dashboard/` and open <http://localhost:5173>, then submit runs as above. See
 `dashboard/README.md`.
+
+## VaR backtest
+
+`coordinator backtest` asks whether the engine's VaR holds up on real prices.
+On the Federal Reserve H.10 FX snapshot (`data/fx/`: seven currencies against
+the dollar, December 2021 to November 2026), each day it holds USD 1M of each
+currency, calibrates correlated GBM on the previous 250 days (drift zero),
+forecasts the one-day 99% VaR with `mcr_risk` (200,000 paths), and compares
+it with the next day's actual P&L. Historical simulation over the same window
+runs alongside. The Kupiec test is over all days, the Basel traffic light over
+the last 250. The result goes to Postgres, and the API serves it as
+`backtest`. `./run-local.sh` runs it once on a fresh stack.
+
+```sh
+docker compose run --rm coordinator backtest   # about 10 s
+```
+
+On this snapshot (998 days, 2 December 2022 to 30 November 2026):
+
+| Model | Breaches (expected 10.0) | Kupiec p | Last 250 days |
+|---|---|---|---|
+| GBM, Monte Carlo (`mcr_risk`) | 11 | 0.75 | 1, green |
+| Historical simulation | 10 | 0.995 | 2, green |
+
+Neither model is rejected at one day and 99%, although the returns are
+fat-tailed (see the main README); one day at 99% is a mild test, and these
+counts say nothing about deeper quantiles or longer horizons.
+`--json` also writes the result as the dashboard's offline snapshot
+(`dashboard/src/data/mock/backtest.json`, written by this command). Its
+per-day numbers match a macOS run of the same code; summary p-values can
+differ in the last digit, from the platform's `math` library.
 
 ## Layout
 
@@ -86,15 +117,18 @@ in `dashboard/` and open <http://localhost:5173>, then submit runs as above. See
   (an HTTP endpoint for a Cloud Run push subscription).
 - `mcrpipe/coordinator.py`: `init`, `submit`, `wait`; the nightly job will call it.
 - `mcrpipe/report.py`: parses mcr_risk's report (values from the exact hex).
+- `mcrpipe/backtest.py`, `db/backtest.sql`: the VaR backtest and its tables.
 - `api/`: the GraphQL server.
 - `dashboard/`: the web dashboard over it.
 - `Dockerfile`: one image, `mcr_risk` built from this repository plus the
   package, for workers and coordinator alike (shard files and the merge must
   come from the same build).
 
-Tests: `PYTHONPATH=. python3 -m unittest discover tests`.
+Tests: `PYTHONPATH=. python3 -m unittest discover tests` (with the packages in
+`requirements.txt`; the backtest's engine tests use `../build/mcr_risk` or
+`$MCR_RISK`, and skip without one).
 
 ## Not yet
 
-The nightly Dagster job (end-of-day data, calibration, VaR backtest),
-Terraform for GCP, and the dashboard's backtest page on real data.
+The nightly Dagster job (new end-of-day data, then calibration, the run and
+the backtest) and Terraform for GCP.

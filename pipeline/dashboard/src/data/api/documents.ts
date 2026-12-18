@@ -65,6 +65,18 @@ export const RunQuery = graphql(`
   }
 `);
 
+export const BacktestQuery = graphql(`
+  query Backtest {
+    backtest {
+      id name dataFile dataSha256 assets notional window confidence paths seed createdAt
+      models {
+        model days breaches expected kupiecP last250Breaches zone
+        series { date var pnl breach }
+      }
+    }
+  }
+`);
+
 export const ShardEventsSubscription = graphql(`
   subscription ShardEvents {
     shardEvents { ...ShardEventFields }

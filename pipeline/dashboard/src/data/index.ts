@@ -18,6 +18,7 @@ export const useRun = backend.useRun;
 export const useShardEvents = backend.useShardEvents;
 export const useRunUpdates = backend.useRunUpdates;
 export const useConnectionError = backend.useConnectionError;
+export const useBacktest = backend.useBacktest;
 /** null when runs are submitted from the CLI instead (see submitCommand). */
 export const submitRun = backend.submitRun;
 

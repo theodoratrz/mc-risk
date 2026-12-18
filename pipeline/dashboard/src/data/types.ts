@@ -66,3 +66,33 @@ export type JobName = "ten-assets" | "option-book";
 export type ChaosMode = "crash" | "error" | "always";
 export type SubmitRunInput = { job: JobName; shards: number; chaos: Record<string, ChaosMode> };
 export type RunUpdate = { id: string; status: RunStatus; round: number };
+
+export type BacktestModelKind = "GBM" | "HISTORICAL";
+export type TrafficLight = "GREEN" | "YELLOW" | "RED";
+/** One tested day: VaR forecast at the close before, against that day's P&L (USD). */
+export type BacktestDay = { date: string; var: number; pnl: number; breach: boolean };
+export type BacktestModel = {
+  model: BacktestModelKind;
+  days: number;
+  breaches: number;
+  expected: number;
+  kupiecP: number;
+  last250Breaches: number;
+  zone: TrafficLight;
+  series: BacktestDay[];
+};
+/** A rolling VaR backtest (pipeline: coordinator backtest). */
+export type Backtest = {
+  id: string;
+  name: string;
+  dataFile: string;
+  dataSha256: string;
+  assets: string[];
+  notional: number;
+  window: number;
+  confidence: number;
+  paths: number;
+  seed: string;
+  createdAt: string;
+  models: BacktestModel[];
+};

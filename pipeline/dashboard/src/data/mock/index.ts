@@ -1,7 +1,9 @@
 // The simulated pipeline as a Backend: seeded runs plus live runs played out in the browser.
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { Backend } from "../backend";
-import type { Run, RunStatus } from "../types";
+import type { Backtest, Run, RunStatus } from "../types";
+// Real output of `coordinator backtest --json` on the Fed H.10 FX snapshot.
+import snapshot from "./backtest.json";
 import { store, submit } from "./store";
 
 function useAllRuns(): Run[] {
@@ -49,6 +51,7 @@ export const mockBackend: Backend = {
     useEffect(() => store.onUpdate((u) => cb.current(u)), [cb]);
   },
 
+  useBacktest: () => snapshot as Backtest,
   useConnectionError: () => null,
 
   submitRun: async (input) => submit(input),
