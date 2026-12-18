@@ -40,6 +40,11 @@ case "${1:-up}" in
     say "Creating tables, topic, subscription and bucket (if missing)"
     docker compose run --rm coordinator init
 
+    if [ "$(docker compose exec -T postgres psql -U mcr -tAc 'select count(*) from backtests')" = 0 ]; then
+      say "Backtesting VaR on the FX snapshot (once; about 10 s)"
+      docker compose run --rm coordinator backtest
+    fi
+
     say "Waiting for the API"
     wait_for_api
 

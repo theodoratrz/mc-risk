@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from .config import Config
 
 SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
+BACKTEST_SCHEMA = SCHEMA.with_name("backtest.sql")
 
 
 def connect(cfg: Config) -> psycopg.Connection:
@@ -25,11 +26,13 @@ def event(conn: psycopg.Connection, run_id: str, idx: int, round_: int, attempt:
 
 
 def apply_schema(cfg: Config) -> bool:
-    """Creates the tables unless they exist; returns whether it did."""
+    """Creates the tables unless they exist; returns whether it made the run
+    tables. The backtest tables are added to an older database too."""
     with connect(cfg) as conn:
         exists = conn.execute("select to_regclass('public.runs') is not null as e").fetchone()["e"]
         if not exists:
             conn.execute(SCHEMA.read_text())
+        conn.execute(BACKTEST_SCHEMA.read_text())
         return not exists
 
 

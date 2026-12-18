@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ cmake make 
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt ./
+COPY cmake cmake
 COPY include include
 COPY src src
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMCR_BUILD_TESTS=OFF -DMCR_BUILD_BENCH=OFF \
@@ -23,5 +24,7 @@ COPY --from=engine /src/build/mcr_risk /usr/local/bin/mcr_risk
 COPY pipeline/db db
 COPY pipeline/mcrpipe mcrpipe
 COPY pipeline/jobs jobs
+# The price history the backtest runs on (coordinator backtest).
+COPY data/fx data/fx
 ENV PYTHONUNBUFFERED=1 MCR_RISK=/usr/local/bin/mcr_risk
 CMD ["python", "-m", "mcrpipe.worker", "pull"]
