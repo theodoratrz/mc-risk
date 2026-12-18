@@ -29,6 +29,10 @@ the same bits. The GraphQL API is at <http://localhost:4000/graphql> (GraphiQL
 in a browser), Postgres on `localhost:5433` (user, password and database
 `mcr`). `docker compose down -v` removes everything.
 
+The stack is for one machine only: Postgres and the API are published on
+127.0.0.1, so nothing else on the network can reach them, and the `mcr` login
+is a throwaway for this local stack, not a credential to reuse anywhere.
+
 ## Failures
 
 A shard file is a pure function of (job, shard, round), so running a shard
