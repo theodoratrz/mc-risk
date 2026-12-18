@@ -18,10 +18,13 @@ option(MCR_TSAN "Enable ThreadSanitizer (exclusive with MCR_SANITIZE)" OFF)
 option(MCR_OPENMP "Build the OpenMP backend of mcr::ThreadPool" OFF)
 option(MCR_PYTHON "Build the mcrisk Python module (pybind11)" OFF)
 
+include(GNUInstallDirs)
+
 # Header-only core library
 add_library(mcr INTERFACE)
 add_library(mcr::mcr ALIAS mcr)
-target_include_directories(mcr INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(mcr INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+                                         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(mcr INTERFACE cxx_std_20)
 # Code paths that must give the same bits need every multiply-add to be fused
 # or not by the source (math::muladd), not by the compiler per site. See
@@ -29,22 +32,9 @@ target_compile_features(mcr INTERFACE cxx_std_20)
 target_compile_options(mcr INTERFACE -ffp-contract=off)
 
 if(MCR_OPENMP)
-  # Apple Clang ships no OpenMP runtime; Homebrew's libomp is keg-only, so
-  # FindOpenMP cannot see it unaided. Point it there (brew install libomp).
-  # GCC and LLVM Clang on Linux need none of this.
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND NOT OpenMP_CXX_FLAGS)
-    find_program(MCR_BREW brew)
-    if(MCR_BREW)
-      execute_process(COMMAND ${MCR_BREW} --prefix libomp OUTPUT_VARIABLE MCR_LIBOMP_PREFIX
-                      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    endif()
-    if(MCR_LIBOMP_PREFIX AND EXISTS "${MCR_LIBOMP_PREFIX}/include/omp.h")
-      set(OpenMP_CXX_FLAGS "-Xclang -fopenmp -I${MCR_LIBOMP_PREFIX}/include" CACHE STRING "")
-      set(OpenMP_CXX_LIB_NAMES omp CACHE STRING "")
-      set(OpenMP_omp_LIBRARY "${MCR_LIBOMP_PREFIX}/lib/libomp.dylib" CACHE FILEPATH "")
-    else()
-      message(FATAL_ERROR "MCR_OPENMP with Apple Clang needs libomp: brew install libomp")
-    endif()
+  include(cmake/mcrOpenMPHints.cmake)
+  if(DEFINED MCR_LIBOMP_FOUND AND NOT MCR_LIBOMP_FOUND)
+    message(FATAL_ERROR "MCR_OPENMP with Apple Clang needs libomp: brew install libomp")
   endif()
   find_package(OpenMP REQUIRED COMPONENTS CXX)
   target_link_libraries(mcr INTERFACE OpenMP::OpenMP_CXX)
@@ -92,6 +82,28 @@ if(MCR_PYTHON)
     set_target_properties(_core PROPERTIES LIBRARY_OUTPUT_DIRECTORY
                           ${CMAKE_CURRENT_SOURCE_DIR}/python/mcrisk)
   endif()
+endif()
+
+# Install the headers, the command-line tools and a CMake package, so that
+# another project can find_package(mcr) and link mcr::mcr. Not when pip builds
+# the Python module, whose wheel holds only that.
+if(NOT SKBUILD)
+  include(CMakePackageConfigHelpers)
+  install(TARGETS mcr EXPORT mcrTargets)
+  install(DIRECTORY include/mcr DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(TARGETS mcr_risk mcr_calibrate mcr_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  set(MCR_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/mcr)
+  install(EXPORT mcrTargets NAMESPACE mcr:: DESTINATION ${MCR_CMAKE_DIR})
+  configure_package_config_file(cmake/mcrConfig.cmake.in
+                                ${CMAKE_CURRENT_BINARY_DIR}/mcrConfig.cmake
+                                INSTALL_DESTINATION ${MCR_CMAKE_DIR})
+  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/mcrConfigVersion.cmake
+                                   VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion
+                                   ARCH_INDEPENDENT)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mcrConfig.cmake
+                ${CMAKE_CURRENT_BINARY_DIR}/mcrConfigVersion.cmake
+                cmake/mcrOpenMPHints.cmake
+          DESTINATION ${MCR_CMAKE_DIR})
 endif()
 
 include(FetchContent)
@@ -154,6 +166,7 @@ if(MCR_BUILD_BENCH)
   set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
   set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
   set(BENCHMARK_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+  set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(benchmark)
 
   add_executable(mcr_bench bench/bench_main.cpp)

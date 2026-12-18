@@ -7,7 +7,7 @@ on:
 
 jobs:
   release:
-    name: Release (${{ matrix.compiler }}${{ matrix.native == 'ON' && ', native' || '' }})
+    name: Release (${{ matrix.compiler }}${{ matrix.native == 'ON' && ', native' || '' }}${{ matrix.openmp == 'ON' && ', OpenMP' || '' }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -16,28 +16,52 @@ jobs:
           - compiler: gcc
             cxx: g++
             native: OFF
+            openmp: OFF
           - compiler: clang
             cxx: clang++
             native: OFF
+            openmp: OFF
           # -march=native turns on FMA, so math::muladd takes the std::fma path
           # on x86 too (the default x86-64 baseline has no FMA).
           - compiler: gcc
             cxx: g++
             native: ON
+            openmp: OFF
+          # The OpenMP backend of ThreadPool, with its bit-identity tests
+          # against the std::thread backend (skipped in the builds above).
+          # Not under TSan: the OpenMP runtimes are not built for it.
+          - compiler: gcc
+            cxx: g++
+            native: OFF
+            openmp: ON
+          - compiler: clang
+            cxx: clang++
+            native: OFF
+            openmp: ON
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Ninja (and libomp for Clang with OpenMP)
+        run: >
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          ${{ matrix.compiler == 'clang' && matrix.openmp == 'ON' && 'libomp-dev' || '' }}
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DMCR_NATIVE=${{ matrix.native }}
+          -DMCR_OPENMP=${{ matrix.openmp }}
       - name: Build (library, tests, benchmarks)
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Install, then build and run a project that uses find_package(mcr)
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/mcr"
+          cmake -S examples/consumer -B build-consumer -G Ninja \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/mcr"
+          cmake --build build-consumer
+          ./build-consumer/consumer
 
   sanitize:
     name: ASan+UBSan (${{ matrix.compiler }})

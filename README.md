@@ -654,7 +654,10 @@ simulation gives an 8% higher VaR and 5% higher CVaR than the GBM model,
 consistent with the fat tails above; it rests on the 13 worst days of five
 years, so that gap is itself uncertain, and nothing here backtests either
 model. The 10-day job gives VaR 231,228 at 99% and 304,810 at 99.9%
-(10M paths), under the same GBM assumptions.
+(10M paths), under the same GBM assumptions. The same job run in the Docker
+image (GCC 13 on Linux, arm64) prints a report identical to the last hex digit
+(`bench/results/docker-gcc13-arm64-fx-book-risk.txt`), as does the Python
+module (`notebooks/fx_var.ipynb`).
 
 ### Covariance recovery
 
@@ -784,8 +787,8 @@ covers the std::thread backend only: OpenMP runtimes as packaged (Homebrew
 libomp, libgomp) are not built for TSan, which then reports false races
 across the region's closing barrier.
 CI builds and tests with GCC and Clang in Release, under ASan+UBSan and under
-TSan, plus GCC with `-march=native` for the FMA path on x86, and builds the
-Python module with `pip install .` and runs its tests
+TSan, plus GCC with `-march=native` for the FMA path on x86 and GCC and
+Clang with the OpenMP backend, and builds the Python module with `pip install .` and runs its tests
 (`.github/workflows/ci.yml`).
 
 The Python module: `pip install .` (scikit-build-core runs this CMake with
@@ -793,6 +796,26 @@ The Python module: `pip install .` (scikit-build-core runs this CMake with
 then `python -m unittest discover -s python/tests` from outside the source
 tree. Configuring with `-DMCR_PYTHON=ON` by hand needs pybind11 installed and
 puts the module in `python/mcrisk/`.
+
+**Install.** `cmake --install build --prefix <dir>` installs the headers, the
+tools (`mcr_risk`, `mcr_calibrate`, `mcr_cli`) and a CMake package, so another
+project can use the library with
+
+```cmake
+find_package(mcr 0.1 REQUIRED)   # with -DCMAKE_PREFIX_PATH=<dir>
+target_link_libraries(my_app PRIVATE mcr::mcr)
+```
+
+`examples/consumer/` is such a project; CI installs and builds it in every
+Release job. An install with `MCR_OPENMP=ON` makes `find_package(mcr)` look
+for OpenMP too (on Apple Clang, in Homebrew's libomp).
+
+**Docker.** `docker build -t mc-risk .` builds the library in Ubuntu 24.04
+with GCC, runs the full test suite (the build fails if a test does), and
+leaves an image with the installed library, the tools, a compiler and CMake:
+`docker run --rm mc-risk` runs `mcr_cli`, and the examples and the FX data
+are in `/usr/local/share/mcr`. `--build-arg OPENMP=ON` adds the OpenMP
+backend.
 
 Regenerating the figures needs matplotlib (`python3 -m pip install matplotlib
 numpy`, ideally in a virtual environment), then `python3 docs/plots/make_plots.py`,
@@ -972,6 +995,11 @@ which reads only `bench/results/`. To rerun the studies as well:
   all of them: books with many equally likely loss directions (a large short
   basket) get little from it. Shifts change only the mean, not the covariance,
   so a broad tail region (a 10-asset short basket at 99%) is fitted poorly.
+
+## Licence and citation
+
+MIT licence (`LICENSE`). To cite mc-risk, use the metadata in `CITATION.cff`
+(GitHub's "Cite this repository" button reads it).
 
 ## Roadmap
 
