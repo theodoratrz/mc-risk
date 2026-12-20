@@ -63,6 +63,7 @@ export interface ReportRow {
   shift_components: number;
   tail_values_kept: number;
   raw: string;
+  verified: boolean | null;
 }
 
 export interface TailRow {
@@ -226,7 +227,7 @@ export function createLoaders(pool: pg.Pool): Loaders {
     report: new DataLoader(async (ids) => {
       const { rows } = await pool.query<ReportRow>(
         `select run_id, paths, mean_hex, variance_hex, std_error_hex, shift_components,
-                tail_values_kept, raw
+                tail_values_kept, raw, verified
            from reports where run_id = any($1::uuid[])`,
         [ids],
       );

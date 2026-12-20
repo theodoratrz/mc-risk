@@ -14,6 +14,8 @@ export type Report = {
   tailValuesKept: number;
   tails: Tail[];
   raw: string;
+  /** From coordinator --verify: same bits as one process; null if not checked. */
+  verified: boolean | null;
 };
 export type Shard = {
   index: number;

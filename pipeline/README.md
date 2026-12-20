@@ -24,8 +24,9 @@ docker compose run --rm coordinator init
 docker compose run --rm coordinator submit jobs/ten-assets.job --shards 16 --verify
 ```
 
-`--verify` also runs the job in one process and checks the merged report has
-the same bits. The GraphQL API is at <http://localhost:4000/graphql> (GraphiQL
+`--verify` also runs the job in one process, checks the merged report has
+the same bits, and stores the answer (`reports.verified`), which the dashboard
+shows on the run; runs without it show "not verified". The GraphQL API is at <http://localhost:4000/graphql> (GraphiQL
 in a browser), Postgres on `localhost:5433` (user, password and database
 `mcr`). `docker compose down -v` removes everything.
 

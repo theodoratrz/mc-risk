@@ -64,7 +64,10 @@ create table reports (
   std_error_hex    text not null,
   shift_components int not null,
   tail_values_kept bigint not null,
-  raw              text not null
+  raw              text not null,
+  -- coordinator --verify: whether a one-process run printed the same report;
+  -- null when the run was not checked
+  verified         boolean
 );
 
 create table tails (

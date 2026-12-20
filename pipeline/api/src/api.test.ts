@@ -122,6 +122,17 @@ describe.skipIf(!reachable)("GraphQL API", () => {
     expect(run.report.tails[1].size).toBe(2715762);
   });
 
+  it("reports verified only when a --verify result is stored", async () => {
+    const q = `query ($id: ID!) { run(id: $id) { report { verified } } }`;
+    let res = await gql(q, { id: done });
+    expect(res.errors).toBeUndefined();
+    expect(res.data.run.report.verified).toBeNull(); // never checked
+    await pool.query("update reports set verified = true where run_id = $1", [done]);
+    res = await gql(q, { id: done });
+    expect(res.data.run.report.verified).toBe(true);
+    await pool.query("update reports set verified = null where run_id = $1", [done]);
+  });
+
   it("decodes the hex to the same doubles Postgres stored", async () => {
     const { data } = await gql(
       `query ($id: ID!) { run(id: $id) { report { tails { var { value } cvar { value } } } } }`,

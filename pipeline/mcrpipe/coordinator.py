@@ -196,6 +196,8 @@ def verify(cfg: Config, run_id: str, merged: str) -> bool:
         p = subprocess.run([cfg.mcr_risk, "single", str(f)], capture_output=True, text=True,
                            check=True)
     same = p.stdout == merged
+    with db.connect(cfg) as conn:
+        conn.execute("update reports set verified = %s where run_id = %s", (same, run_id))
     print("verify: the sharded report is", "bit-identical to one process" if same
           else "DIFFERENT from one process")
     return same

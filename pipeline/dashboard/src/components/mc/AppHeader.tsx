@@ -12,7 +12,8 @@ export function AppHeader() {
   }, [dark]);
   const active = useRuns().some((r) => r.status === "RUNNING" || r.status === "MERGING");
   const offline = useConnectionError();
-  const label = dataSource === "api" ? (import.meta.env.VITE_PIPELINE_LABEL ?? "local · 4 workers") : "simulated · 4 workers";
+  // Where the data comes from, nothing more: no stored data says how many workers are up.
+  const label = dataSource === "api" ? (import.meta.env.VITE_PIPELINE_LABEL ?? "local API") : "simulated";
   const nav = "rounded-sm px-2.5 py-1 text-[13px] text-muted-foreground transition-colors hover:text-foreground";
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur">
